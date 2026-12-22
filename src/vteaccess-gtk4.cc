@@ -76,6 +76,8 @@ typedef struct _VteAccessibleText
         VteAccessibleTextContents  contents[2];
         guint                      contents_flip : 1;
         guint                      text_scrolled : 1;
+        /* Whether the program describes its interface instead (OSC 508) */
+        guint                      hidden : 1;
 } VteAccessibleText;
 
 static inline gboolean
@@ -86,6 +88,8 @@ _pango_color_equal(const PangoColor *a,
                a->green == b->green &&
                a->blue  == b->blue;
 }
+
+static VteAccessibleText *vte_accessible_text_get (VteTerminal *terminal);
 
 static void
 vte_accessible_text_contents_init (VteAccessibleTextContents *contents)
@@ -282,7 +286,8 @@ vte_accessible_text_contents_snapshot (VteAccessibleTextContents *contents,
         GString *gstr = g_string_new (nullptr);
 
         try {
-                impl->get_text_displayed_a11y (gstr, &contents->attrs);
+                if (!vte_accessible_text_get (terminal)->hidden)
+                        impl->get_text_displayed_a11y (gstr, &contents->attrs);
         } catch (...) {
                 g_string_truncate (gstr, 0);
         }
@@ -987,6 +992,21 @@ vte_accessible_text_selection_changed (VteTerminal       *terminal,
 
         gtk_accessible_text_update_caret_position (GTK_ACCESSIBLE_TEXT (terminal));
         gtk_accessible_text_update_selection_bound (GTK_ACCESSIBLE_TEXT (terminal));
+}
+
+void
+_vte_accessible_text_set_hidden (GtkAccessibleText *accessible,
+                                 gboolean           hidden)
+{
+        VteTerminal *terminal = VTE_TERMINAL (accessible);
+        VteAccessibleText *state = vte_accessible_text_get (terminal);
+
+        if (state->hidden == !!hidden)
+                return;
+
+        state->hidden = !!hidden;
+        state->text_scrolled = FALSE;
+        vte_accessible_text_contents_changed (terminal, state);
 }
 
 void

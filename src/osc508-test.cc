@@ -1,0 +1,181 @@
+/*
+ * Copyright © 2026 Henry Catalini Smith
+ *
+ * This library is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this library.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/* Runs the shared examples of https://github.com/osc508/spec (tests/) through
+ * VTE's own parser: osc508-test updates.json messages.json */
+
+#include "config.h"
+
+#include <cstdio>
+#include <fstream>
+
+#include <fmt/format.h>
+#include <nlohmann/json.hpp>
+#include <simdutf.h>
+
+#include "osc508.hh"
+#include "parser-glue.hh"
+#include "utf8.hh"
+
+using json = nlohmann::json;
+using namespace vte::osc508;
+
+static json
+to_json(Node const& n)
+{
+        auto j = json{{"id", n.id}, {"role", n.role}, {"children", n.children},
+                      {"labelled_by", n.labelled_by}, {"described_by", n.described_by},
+                      {"controls", n.controls}, {"actions", n.actions},
+                      {"busy", n.busy}, {"disabled", n.disabled}, {"hidden", n.hidden},
+                      {"required", n.required}, {"invalid", n.invalid},
+                      {"protected", n.is_protected}, {"multiline", n.multiline},
+                      {"multiselectable", n.multiselectable}, {"readonly", n.readonly}};
+        auto const put = [&](char const* name, auto const& v) { if (v) j[name] = *v; };
+        put("label", n.label); put("value", n.value); put("description", n.description);
+        put("placeholder", n.placeholder); put("lang", n.lang);
+        put("selected", n.selected); put("expanded", n.expanded); put("pressed", n.pressed);
+        put("num", n.num); put("min", n.min); put("max", n.max); put("step", n.step);
+        put("pos", n.pos); put("size", n.size); put("level", n.level);
+        put("rows", n.rows); put("cols", n.cols); put("row", n.row); put("col", n.col);
+        put("active", n.active); put("bounds", n.bounds);
+        if (n.checked)
+                j["checked"] = *n.checked == Checked::eMIXED ? json("mixed") : json(*n.checked == Checked::eTRUE);
+        if (n.live)
+                j["live"] = *n.live == Live::eOFF ? "off" : *n.live == Live::ePOLITE ? "polite" : "assertive";
+        if (n.sel)
+                j["sel"] = {{"anchor", n.sel->anchor}, {"focus", n.sel->focus}};
+        for (auto const& [id, label] : n.custom_actions)
+                j["custom_actions"].push_back({{"id", id}, {"label", label}});
+        return j;
+}
+
+static json
+to_json(Tree const& t)
+{
+        auto j = json{{"name", t.name}, {"seq", t.seq}, {"root", t.root}, {"focus", t.focus},
+                      {"presentation", t.supplement ? "supplement" : "replace"}};
+        if (t.region)
+                j["region"] = {{"rows", t.region->rows}, {"cursor", t.region->cursor}};
+        for (auto const& [id, node] : t.nodes)
+                j["nodes"][std::to_string(id)] = to_json(*node);
+        return j;
+}
+
+/* Whether @got has what @want lists. Absent, false and empty are the same. */
+static bool
+matches(json const& want, json const& got)
+{
+        if (want.is_null())
+                return got.is_null() || got == false || (got.is_array() && got.empty());
+        if (want.is_object()) {
+                if (!got.is_object())
+                        return false;
+                for (auto const& [key, v] : want.items())
+                        if (!matches(v, got.contains(key) ? got[key] : json{}))
+                                return false;
+                return true;
+        }
+        if (want.is_array()) {
+                if (!got.is_array() || want.size() != got.size())
+                        return want.empty() && got.is_null();
+                for (auto i = size_t{0}; i < want.size(); ++i)
+                        if (!matches(want[i], got[i]))
+                                return false;
+                return true;
+        }
+        if (want == false && got.is_null())
+                return true;
+        return want == got;
+}
+
+static int
+check_updates(json const& cases)
+{
+        auto failed = 0;
+        for (auto const& c : cases) {
+                auto before = std::shared_ptr<Tree const>{};
+                for (auto const& u : c.value("before", json::array()))
+                        before = apply_update(before.get(), u.get<std::string>()).tree;
+                auto const r = apply_update(before.get(), c["update"].get<std::string>());
+                auto const got = r.result == Result::eAPPLIED ? "applied" :
+                        r.result == Result::eREJECTED ? "rejected" : "incomplete";
+                auto ok = c["result"] == got;
+                if (ok && r.tree && c.contains("expect"))
+                        ok = matches(c["expect"], to_json(*r.tree));
+                if (!ok) {
+                        fmt::println("FAIL update: {} (got {})", c["name"].get<std::string>(), got);
+                        ++failed;
+                }
+        }
+        return failed;
+}
+
+static int
+check_messages(json const& cases)
+{
+        auto failed = 0;
+        for (auto const& c : cases) {
+                auto session = Session{};
+                auto now = uint64_t{0};
+                session.set_wanted(now);
+                session.enable(false, now);
+
+                auto decoder = vte::base::UTF8Decoder{};
+                auto parser = vte::parser::Parser{};
+                auto seq = vte::parser::Sequence{parser};
+                for (auto const& write : c["writes"]) {
+                        now += write["after"].get<uint64_t>();
+                        for (auto const byte : write["bytes"].get<std::string>()) {
+                                if (decoder.decode(uint8_t(byte)) != vte::base::UTF8Decoder::ACCEPT)
+                                        continue;
+                                if (parser.feed(decoder.codepoint()) != VTE_SEQ_OSC)
+                                        continue;
+                                auto const u32 = seq.string();
+                                auto str = std::string(simdutf::utf8_length_from_utf32(u32.data(), u32.size()), '\0');
+                                str.resize(simdutf::convert_utf32_to_utf8(u32.data(), u32.size(), str.data()));
+                                auto const st = seq.terminator() == 7 ? 1 : 2;
+                                if (str.starts_with("508;"))
+                                        session.sequence(std::string_view{str}.substr(4),
+                                                         2 + str.size() + st, now);
+                        }
+                }
+
+                auto const& expect = c["expect"];
+                auto got = json{{"seq", session.tree() ? json(session.tree()->seq) : json{}},
+                                {"announced", json::array()}};
+                for (auto const& a : session.take_announcements())
+                        got["announced"].push_back({{"text", a.text},
+                                                    {"priority", a.assertive ? "assertive" : "polite"}});
+                if (got["seq"] != expect["seq"] || got["announced"] != expect["announced"]) {
+                        fmt::println("FAIL message: {} (got {})", c["name"].get<std::string>(), got.dump());
+                        ++failed;
+                }
+        }
+        return failed;
+}
+
+int
+main(int argc, char* argv[])
+{
+        if (argc != 3)
+                return 2;
+        auto updates = std::ifstream{argv[1]}, messages = std::ifstream{argv[2]};
+        auto const u = json::parse(updates), m = json::parse(messages);
+        auto const failed = check_updates(u) + check_messages(m);
+        fmt::println("{} updates, {} messages, {} failed", u.size(), m.size(), failed);
+        return failed ? 1 : 0;
+}

@@ -1,0 +1,902 @@
+/*
+ * Copyright © 2026 Henry Catalini Smith
+ *
+ * This library is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this library.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/* Each node of a program's tree is a VteOsc508Node, which is a GObject but not
+ * a widget. GTK has no public way to say that the children of such an object
+ * changed, but it sends a child-added or child-removed event when the `hidden`
+ * state of one changes, so that's what is used here.
+ */
+
+#include "config.h"
+
+#include <algorithm>
+#include <cmath>
+#include <set>
+#include <unistd.h>
+
+#include "vteinternal.hh"
+#include "vteaccess-gtk4.h"
+#include "osc508-gtk4.hh"
+
+using vte::osc508::Live;
+using vte::osc508::Node;
+using vte::osc508::Tree;
+
+static constexpr char const k_host_key[] = "vte-osc508-host";
+
+/* The accessible object of a node */
+
+struct VteOsc508Node {
+        GObject parent_instance;
+
+        uint32_t id;
+        GtkAccessibleRole role;
+        GtkATContext* at_context;
+        /* Not references: the host unlinks nodes before they go. */
+        GtkWidget* terminal;
+        VteOsc508Node* parent;
+        uint32_t parent_id;
+        VteOsc508Node* first_child;
+        GtkAccessible* next;
+        GdkRectangle bounds; /* relative to the parent */
+        bool focusable;
+        bool focused;
+        /* The text of text fields */
+        char* text;
+        unsigned length;
+        unsigned caret;
+        unsigned sel_start, sel_end;
+};
+
+struct VteOsc508NodeClass {
+        GObjectClass parent_class;
+};
+
+enum { PROP_ACCESSIBLE_ROLE = 1 };
+
+static GType vte_osc508_node_get_type(void);
+#define NODE(obj) (reinterpret_cast<VteOsc508Node*>(obj))
+
+static GtkATContext*
+node_get_at_context(GtkAccessible* accessible)
+{
+        auto const self = NODE(accessible);
+        if (!self->at_context) {
+                if (!self->terminal)
+                        return nullptr;
+                self->at_context = gtk_at_context_create(self->role, accessible,
+                                                         gtk_widget_get_display(self->terminal));
+        }
+        return self->at_context ? GTK_AT_CONTEXT(g_object_ref(self->at_context)) : nullptr;
+}
+
+static gboolean
+node_get_platform_state(GtkAccessible* accessible,
+                        GtkAccessiblePlatformState state)
+{
+        auto const self = NODE(accessible);
+        switch (state) {
+        case GTK_ACCESSIBLE_PLATFORM_STATE_FOCUSABLE: return self->focusable;
+        case GTK_ACCESSIBLE_PLATFORM_STATE_FOCUSED: return self->focused;
+        default: return false;
+        }
+}
+
+static GtkAccessible*
+ref_accessible(void* object)
+{
+        return object ? GTK_ACCESSIBLE(g_object_ref(object)) : nullptr;
+}
+
+static GtkAccessible*
+node_get_accessible_parent(GtkAccessible* accessible)
+{
+        auto const self = NODE(accessible);
+        return self->parent ? ref_accessible(self->parent) : ref_accessible(self->terminal);
+}
+
+static GtkAccessible*
+node_get_first_accessible_child(GtkAccessible* accessible)
+{
+        return ref_accessible(NODE(accessible)->first_child);
+}
+
+static GtkAccessible*
+node_get_next_accessible_sibling(GtkAccessible* accessible)
+{
+        auto const self = NODE(accessible);
+        /* The root comes ahead of the terminal's own children, which can
+         * change at any time. */
+        if (!self->parent && self->terminal)
+                return ref_accessible(gtk_widget_get_first_child(self->terminal));
+        return ref_accessible(self->next);
+}
+
+static gboolean
+node_get_bounds(GtkAccessible* accessible,
+                int* x,
+                int* y,
+                int* width,
+                int* height)
+{
+        auto const& bounds = NODE(accessible)->bounds;
+        *x = bounds.x;
+        *y = bounds.y;
+        *width = bounds.width;
+        *height = bounds.height;
+        return true;
+}
+
+static void
+node_accessible_init(GtkAccessibleInterface* iface)
+{
+        iface->get_at_context = node_get_at_context;
+        iface->get_platform_state = node_get_platform_state;
+        iface->get_accessible_parent = node_get_accessible_parent;
+        iface->get_first_accessible_child = node_get_first_accessible_child;
+        iface->get_next_accessible_sibling = node_get_next_accessible_sibling;
+        iface->get_bounds = node_get_bounds;
+}
+
+/* GTK wants the bytes to end with a NUL. */
+static GBytes*
+node_slice(VteOsc508Node* self,
+           unsigned start,
+           unsigned end)
+{
+        end = std::min(end, self->length);
+        start = std::min(start, end);
+        auto const str = g_utf8_substring(self->text ? self->text : "", start, end);
+        return g_bytes_new_take(str, strlen(str) + 1);
+}
+
+static GBytes*
+node_get_contents(GtkAccessibleText* accessible,
+                  unsigned start,
+                  unsigned end)
+{
+        return node_slice(NODE(accessible), start, end);
+}
+
+/* Fields hold a line or a few, so anything longer than a character is the
+ * whole text, which is what Orca reads for a field anyway. */
+static GBytes*
+node_get_contents_at(GtkAccessibleText* accessible,
+                     unsigned offset,
+                     GtkAccessibleTextGranularity granularity,
+                     unsigned* start,
+                     unsigned* end)
+{
+        auto const self = NODE(accessible);
+        auto const character = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER;
+        *start = character ? std::min(offset, self->length) : 0;
+        *end = character ? std::min(*start + 1, self->length) : self->length;
+        return node_slice(self, *start, *end);
+}
+
+static unsigned
+node_get_caret_position(GtkAccessibleText* accessible)
+{
+        return NODE(accessible)->caret;
+}
+
+static gboolean
+node_get_selection(GtkAccessibleText* accessible,
+                   gsize* n_ranges,
+                   GtkAccessibleTextRange** ranges)
+{
+        auto const self = NODE(accessible);
+        *n_ranges = 0;
+        if (self->sel_start == self->sel_end)
+                return false;
+        *n_ranges = 1;
+        *ranges = g_new(GtkAccessibleTextRange, 1);
+        (*ranges)[0] = {self->sel_start, self->sel_end - self->sel_start};
+        return true;
+}
+
+static void
+node_accessible_text_init(GtkAccessibleTextInterface* iface)
+{
+        iface->get_contents = node_get_contents;
+        iface->get_contents_at = node_get_contents_at;
+        iface->get_caret_position = node_get_caret_position;
+        iface->get_selection = node_get_selection;
+}
+
+G_DEFINE_TYPE_WITH_CODE(VteOsc508Node, vte_osc508_node, G_TYPE_OBJECT,
+                        G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE, node_accessible_init)
+                        G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE_TEXT, node_accessible_text_init))
+
+static void
+vte_osc508_node_init(VteOsc508Node*)
+{
+}
+
+static void
+vte_osc508_node_dispose(GObject* object)
+{
+        /* The context refers back to the node as it goes, so this can't wait
+         * for finalize. */
+        g_clear_object(&NODE(object)->at_context);
+        G_OBJECT_CLASS(vte_osc508_node_parent_class)->dispose(object);
+}
+
+static void
+vte_osc508_node_finalize(GObject* object)
+{
+        g_free(NODE(object)->text);
+        G_OBJECT_CLASS(vte_osc508_node_parent_class)->finalize(object);
+}
+
+static void
+vte_osc508_node_get_property(GObject* object,
+                             unsigned,
+                             GValue* value,
+                             GParamSpec*)
+{
+        g_value_set_enum(value, NODE(object)->role);
+}
+
+static void
+vte_osc508_node_set_property(GObject* object,
+                             unsigned,
+                             GValue const* value,
+                             GParamSpec*)
+{
+        NODE(object)->role = GtkAccessibleRole(g_value_get_enum(value));
+}
+
+static void
+vte_osc508_node_class_init(VteOsc508NodeClass* klass)
+{
+        auto const object_class = G_OBJECT_CLASS(klass);
+        object_class->dispose = vte_osc508_node_dispose;
+        object_class->finalize = vte_osc508_node_finalize;
+        object_class->get_property = vte_osc508_node_get_property;
+        object_class->set_property = vte_osc508_node_set_property;
+        g_object_class_override_property(object_class, PROP_ACCESSIBLE_ROLE, "accessible-role");
+}
+
+/* What GTK is told about a node */
+
+static GtkAccessibleRole
+platform_role(Node const& node)
+{
+        static auto const map = std::map<std::string, GtkAccessibleRole, std::less<>>{
+                {"alert", GTK_ACCESSIBLE_ROLE_ALERT},
+                {"alertdialog", GTK_ACCESSIBLE_ROLE_ALERT_DIALOG},
+                {"cell", GTK_ACCESSIBLE_ROLE_CELL},
+                {"checkbox", GTK_ACCESSIBLE_ROLE_CHECKBOX},
+                {"columnheader", GTK_ACCESSIBLE_ROLE_COLUMN_HEADER},
+                {"combobox", GTK_ACCESSIBLE_ROLE_COMBO_BOX},
+                {"dialog", GTK_ACCESSIBLE_ROLE_DIALOG},
+                {"document", GTK_ACCESSIBLE_ROLE_DOCUMENT},
+                {"grid", GTK_ACCESSIBLE_ROLE_GRID},
+                {"gridcell", GTK_ACCESSIBLE_ROLE_GRID_CELL},
+                {"group", GTK_ACCESSIBLE_ROLE_GROUP},
+                {"heading", GTK_ACCESSIBLE_ROLE_HEADING},
+                {"image", GTK_ACCESSIBLE_ROLE_IMG},
+                {"link", GTK_ACCESSIBLE_ROLE_LINK},
+                {"list", GTK_ACCESSIBLE_ROLE_LIST},
+                {"listbox", GTK_ACCESSIBLE_ROLE_LIST_BOX},
+                {"listitem", GTK_ACCESSIBLE_ROLE_LIST_ITEM},
+                {"log", GTK_ACCESSIBLE_ROLE_LOG},
+                {"menu", GTK_ACCESSIBLE_ROLE_MENU},
+                {"menubar", GTK_ACCESSIBLE_ROLE_MENU_BAR},
+                {"menuitem", GTK_ACCESSIBLE_ROLE_MENU_ITEM},
+                {"menuitemcheckbox", GTK_ACCESSIBLE_ROLE_MENU_ITEM_CHECKBOX},
+                {"menuitemradio", GTK_ACCESSIBLE_ROLE_MENU_ITEM_RADIO},
+                {"meter", GTK_ACCESSIBLE_ROLE_METER},
+                {"note", GTK_ACCESSIBLE_ROLE_NOTE},
+                /* GTK calls ARIA's option an "option pane" on AT-SPI. */
+                {"option", GTK_ACCESSIBLE_ROLE_LIST_ITEM},
+                {"paragraph", GTK_ACCESSIBLE_ROLE_PARAGRAPH},
+                {"progressbar", GTK_ACCESSIBLE_ROLE_PROGRESS_BAR},
+                {"radio", GTK_ACCESSIBLE_ROLE_RADIO},
+                {"radiogroup", GTK_ACCESSIBLE_ROLE_RADIO_GROUP},
+                {"region", GTK_ACCESSIBLE_ROLE_REGION},
+                {"row", GTK_ACCESSIBLE_ROLE_ROW},
+                {"rowgroup", GTK_ACCESSIBLE_ROLE_ROW_GROUP},
+                {"rowheader", GTK_ACCESSIBLE_ROLE_ROW_HEADER},
+                {"scrollbar", GTK_ACCESSIBLE_ROLE_SCROLLBAR},
+                {"searchbox", GTK_ACCESSIBLE_ROLE_SEARCH_BOX},
+                {"separator", GTK_ACCESSIBLE_ROLE_SEPARATOR},
+                {"slider", GTK_ACCESSIBLE_ROLE_SLIDER},
+                {"spinbutton", GTK_ACCESSIBLE_ROLE_SPIN_BUTTON},
+                {"status", GTK_ACCESSIBLE_ROLE_STATUS},
+                {"switch", GTK_ACCESSIBLE_ROLE_SWITCH},
+                {"tab", GTK_ACCESSIBLE_ROLE_TAB},
+                {"table", GTK_ACCESSIBLE_ROLE_TABLE},
+                {"tablist", GTK_ACCESSIBLE_ROLE_TAB_LIST},
+                {"tabpanel", GTK_ACCESSIBLE_ROLE_TAB_PANEL},
+                {"terminal", GTK_ACCESSIBLE_ROLE_TERMINAL},
+                {"text", GTK_ACCESSIBLE_ROLE_LABEL},
+                {"textbox", GTK_ACCESSIBLE_ROLE_TEXT_BOX},
+                {"timer", GTK_ACCESSIBLE_ROLE_TIMER},
+                {"toolbar", GTK_ACCESSIBLE_ROLE_TOOLBAR},
+                {"tooltip", GTK_ACCESSIBLE_ROLE_TOOLTIP},
+                {"tree", GTK_ACCESSIBLE_ROLE_TREE},
+                {"treeitem", GTK_ACCESSIBLE_ROLE_TREE_ITEM},
+        };
+        if (node.role == "button")
+                return node.pressed ? GTK_ACCESSIBLE_ROLE_TOGGLE_BUTTON : GTK_ACCESSIBLE_ROLE_BUTTON;
+        auto const it = map.find(node.role);
+        return it == map.end() ? GTK_ACCESSIBLE_ROLE_GROUP : it->second;
+}
+
+static bool
+is_focusable(Node const& node)
+{
+        static auto const roles = std::set<std::string, std::less<>>{
+                "button", "link", "checkbox", "switch", "radio", "option", "menuitem", "tab",
+                "menuitemcheckbox", "menuitemradio", "treeitem", "slider", "spinbutton", "gridcell",
+        };
+        return !node.disabled &&
+                (!node.actions.empty() || node.is_text_field() || roles.contains(node.role));
+}
+
+static std::optional<std::string>
+platform_label(Tree const& tree,
+               Node const& node)
+{
+        if (node.label)
+                return node.label;
+        auto names = std::string{};
+        for (auto const id : node.labelled_by) {
+                auto const other = tree.get(id);
+                if (!other)
+                        continue;
+                auto const& name = other->label ? other->label : other->value;
+                if (name && !name->empty())
+                        names += (names.empty() ? "" : " ") + *name;
+        }
+        if (!names.empty())
+                return names;
+        if (node.role == "text" || node.role == "option" || node.liveness() != Live::eOFF)
+                return node.value;
+        return std::nullopt;
+}
+
+static void
+set_hidden(VteOsc508Node* self,
+           bool hidden)
+{
+        gtk_accessible_update_state(GTK_ACCESSIBLE(self),
+                                    GTK_ACCESSIBLE_STATE_HIDDEN, gboolean(hidden),
+                                    GTK_ACCESSIBLE_VALUE_UNDEFINED);
+}
+
+static VteOsc508Node*
+node_new(GtkWidget* terminal,
+         Node const& node,
+         uint32_t parent_id)
+{
+        auto const self = NODE(g_object_new(vte_osc508_node_get_type(), nullptr));
+        self->id = node.id;
+        self->role = platform_role(node);
+        self->terminal = terminal;
+        self->parent_id = parent_id;
+        /* Until it's linked into the tree. Showing it says it was added. */
+        set_hidden(self, true);
+        return self;
+}
+
+/* Unlinks nodes from the tree and from each other. GTK follows the links as it
+ * lets go of a node, so none may be freed until they're all unlinked, and
+ * nothing that stays may still link to them. */
+static void
+release_nodes(std::vector<VteOsc508Node*> const& nodes)
+{
+        for (auto const self : nodes) {
+                self->terminal = nullptr;
+                self->parent = nullptr;
+                self->first_child = nullptr;
+                self->next = nullptr;
+        }
+        for (auto const self : nodes)
+                gtk_accessible_set_accessible_parent(GTK_ACCESSIBLE(self), nullptr, nullptr);
+        for (auto const self : nodes)
+                g_object_unref(self);
+}
+
+static void
+node_update(VteOsc508Node* self,
+            Tree const& tree,
+            Node const& node)
+{
+        auto const accessible = GTK_ACCESSIBLE(self);
+
+        auto const property = [&](GtkAccessibleProperty p, auto const& v) {
+                if (!v)
+                        gtk_accessible_reset_property(accessible, p);
+                else if constexpr (requires { v->c_str(); })
+                        gtk_accessible_update_property(accessible, p, v->c_str(), -1);
+                else
+                        gtk_accessible_update_property(accessible, p, *v, -1);
+        };
+        auto const flag = [](bool v) { return v ? std::optional<gboolean>{true} : std::nullopt; };
+        auto const clamped = [](std::optional<uint32_t> v) {
+                return v ? std::optional<int>{std::min(*v, uint32_t(G_MAXINT))} : std::nullopt;
+        };
+        property(GTK_ACCESSIBLE_PROPERTY_LABEL, platform_label(tree, node));
+        property(GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, node.description);
+        property(GTK_ACCESSIBLE_PROPERTY_PLACEHOLDER, node.placeholder);
+        property(GTK_ACCESSIBLE_PROPERTY_MULTI_LINE, flag(node.multiline));
+        property(GTK_ACCESSIBLE_PROPERTY_MULTI_SELECTABLE, flag(node.multiselectable));
+        property(GTK_ACCESSIBLE_PROPERTY_READ_ONLY, flag(node.readonly));
+        property(GTK_ACCESSIBLE_PROPERTY_REQUIRED, flag(node.required));
+        property(GTK_ACCESSIBLE_PROPERTY_LEVEL, clamped(node.level));
+        property(GTK_ACCESSIBLE_PROPERTY_VALUE_NOW, node.num);
+        property(GTK_ACCESSIBLE_PROPERTY_VALUE_MIN, node.min);
+        property(GTK_ACCESSIBLE_PROPERTY_VALUE_MAX, node.max);
+        property(GTK_ACCESSIBLE_PROPERTY_VALUE_TEXT,
+                 node.num && !node.is_text_field() ? node.value : std::nullopt);
+
+        auto const state = [&](GtkAccessibleState s, std::optional<int> v) {
+                if (v)
+                        gtk_accessible_update_state(accessible, s, *v, -1);
+                else
+                        gtk_accessible_reset_state(accessible, s);
+        };
+        state(GTK_ACCESSIBLE_STATE_CHECKED,
+              !node.checked ? std::nullopt :
+              std::optional<int>{*node.checked == vte::osc508::Checked::eMIXED ? GTK_ACCESSIBLE_TRISTATE_MIXED :
+                                 *node.checked == vte::osc508::Checked::eTRUE ? GTK_ACCESSIBLE_TRISTATE_TRUE :
+                                 GTK_ACCESSIBLE_TRISTATE_FALSE});
+        state(GTK_ACCESSIBLE_STATE_PRESSED, node.pressed);
+        state(GTK_ACCESSIBLE_STATE_SELECTED, node.selected);
+        state(GTK_ACCESSIBLE_STATE_EXPANDED, node.expanded);
+        state(GTK_ACCESSIBLE_STATE_DISABLED, flag(node.disabled));
+        state(GTK_ACCESSIBLE_STATE_BUSY, flag(node.busy));
+        state(GTK_ACCESSIBLE_STATE_INVALID,
+              node.invalid ? std::optional<int>{GTK_ACCESSIBLE_INVALID_TRUE} : std::nullopt);
+
+        auto const relation = [&](GtkAccessibleRelation r, std::optional<uint32_t> v) {
+                if (auto const n = clamped(v))
+                        gtk_accessible_update_relation(accessible, r, *n, -1);
+                else
+                        gtk_accessible_reset_relation(accessible, r);
+        };
+        relation(GTK_ACCESSIBLE_RELATION_POS_IN_SET, node.pos);
+        relation(GTK_ACCESSIBLE_RELATION_SET_SIZE, node.size);
+        relation(GTK_ACCESSIBLE_RELATION_ROW_COUNT, node.rows);
+        relation(GTK_ACCESSIBLE_RELATION_COL_COUNT, node.cols);
+        relation(GTK_ACCESSIBLE_RELATION_ROW_INDEX, node.row);
+        relation(GTK_ACCESSIBLE_RELATION_COL_INDEX, node.col);
+
+        self->focusable = is_focusable(node);
+
+        /* A label's or button's value isn't text one can move through. */
+        auto const text = node.is_text_field() || platform_role(node) == GTK_ACCESSIBLE_ROLE_DOCUMENT ?
+                node.value.value_or("") : std::string{};
+        auto const text_changed = text != (self->text ? self->text : "");
+        auto const old_length = self->length;
+        auto const old_caret = self->caret;
+        auto const is_text = node.is_text_field();
+        if (text_changed) {
+                /* GTK reads the text that goes while it's still there. */
+                if (is_text && old_length > 0)
+                        gtk_accessible_text_update_contents(GTK_ACCESSIBLE_TEXT(self),
+                                                            GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_REMOVE,
+                                                            0, old_length);
+                g_free(self->text);
+                self->text = g_strdup(text.c_str());
+                self->length = g_utf8_strlen(self->text, -1);
+        }
+        auto const anchor = node.sel ? std::min(node.sel->anchor, self->length) : self->length;
+        self->caret = node.sel ? std::min(node.sel->focus, self->length) : self->length;
+        self->sel_start = std::min(anchor, self->caret);
+        self->sel_end = std::max(anchor, self->caret);
+        if (is_text) {
+                if (text_changed && self->length > 0)
+                        gtk_accessible_text_update_contents(GTK_ACCESSIBLE_TEXT(self),
+                                                            GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_INSERT,
+                                                            0, self->length);
+                if (self->caret != old_caret)
+                        gtk_accessible_text_update_caret_position(GTK_ACCESSIBLE_TEXT(self));
+        }
+}
+
+/* What a node and everything shown below it says */
+static void
+append_text(Tree const& tree,
+            std::set<uint32_t> const& shown,
+            Node const& node,
+            std::string& out)
+{
+        for (auto const part : {&node.label, &node.value})
+                if (*part && !(*part)->empty())
+                        out += (out.empty() ? "" : ", ") + **part;
+        for (auto const id : node.children)
+                if (shown.contains(id))
+                        append_text(tree, shown, *tree.get(id), out);
+}
+
+namespace vte::osc508 {
+
+Host::Host(GtkWidget* widget,
+           vte::terminal::Terminal* terminal)
+        : m_widget{widget},
+          m_terminal{terminal}
+{
+        g_object_set_data(G_OBJECT(widget), k_host_key, this);
+}
+
+Host::~Host()
+{
+        g_object_set_data(G_OBJECT(m_widget), k_host_key, nullptr);
+        g_clear_handle_id(&m_poll_source, g_source_remove);
+        g_clear_handle_id(&m_refresh_source, g_source_remove);
+        drop_nodes();
+}
+
+static GtkAccessibleInterface* parent_accessible_iface;
+
+/* The tree comes ahead of the widget's own children. Being asked for it is
+ * also the only sign that something wants it: GTK doesn't say when assistive
+ * technologies come or go. */
+GtkAccessible*
+Host::first_accessible_child(GtkAccessible* accessible)
+{
+        if (auto const host = static_cast<Host*>(g_object_get_data(G_OBJECT(accessible), k_host_key))) {
+                host->m_session.set_wanted(now());
+                host->after();
+                if (host->m_root)
+                        return ref_accessible(host->m_root);
+        }
+        return parent_accessible_iface->get_first_accessible_child(accessible);
+}
+
+void
+Host::accessible_iface_init(GtkAccessibleInterface* iface)
+{
+        parent_accessible_iface = static_cast<GtkAccessibleInterface*>(g_type_interface_peek_parent(iface));
+        iface->get_first_accessible_child = first_accessible_child;
+}
+
+void
+Host::set_mode(int mode,
+               bool set,
+               bool alternate_screen)
+{
+        if (mode != Session::k_mode_session)
+                return; /* GTK can't pass on actions to anything but widgets */
+        if (!set)
+                return end();
+
+        m_session.enable(alternate_screen, now());
+        if (m_poll_source == 0) {
+                m_poll_source = g_timeout_add(1000, [](void* data) -> gboolean {
+                        auto const host = static_cast<Host*>(data);
+                        auto foreground = std::optional<int>{};
+                        if (auto const& pty = host->m_terminal->pty())
+                                foreground = tcgetpgrp(pty->fd());
+                        host->m_session.poll(foreground, now());
+                        host->after();
+                        if (host->m_session.enabled())
+                                return G_SOURCE_CONTINUE;
+                        host->m_poll_source = 0;
+                        return G_SOURCE_REMOVE;
+                }, this);
+        }
+        after();
+}
+
+void
+Host::sequence(std::string_view str,
+               size_t length)
+{
+        m_session.sequence(str, length, now());
+        after();
+}
+
+void
+Host::screen_changed(bool alternate_screen)
+{
+        m_session.screen_changed(alternate_screen);
+        after();
+}
+
+void
+Host::end()
+{
+        m_session.end();
+        after();
+}
+
+void
+Host::focus_changed()
+{
+        if (m_root)
+                queue_refresh();
+}
+
+/* Sends what the session wants to say, and presents what changed. */
+void
+Host::after()
+{
+        if (auto const replies = m_session.take_replies(); !replies.empty())
+                m_terminal->send_child(replies);
+        if (m_session.tree() != m_shown_tree || m_session.has_announcements())
+                queue_refresh();
+}
+
+/* Programs can update far more often than anyone can listen, so the tree is
+ * only read once per pass of the main loop. */
+void
+Host::queue_refresh()
+{
+        if (m_refresh_source != 0)
+                return;
+        m_refresh_source = g_idle_add_full(G_PRIORITY_DEFAULT, [](void* data) -> gboolean {
+                auto const host = static_cast<Host*>(data);
+                host->m_refresh_source = 0;
+                try {
+                        host->refresh();
+                } catch (...) {
+                        vte::log_exception();
+                }
+                return G_SOURCE_REMOVE;
+        }, this, nullptr);
+}
+
+void
+Host::drop_nodes()
+{
+        auto nodes = std::vector<VteOsc508Node*>{};
+        for (auto const& [id, node] : m_nodes)
+                nodes.push_back(node);
+        m_nodes.clear();
+        m_root = m_focused = nullptr;
+        release_nodes(nodes);
+        m_active_said.reset();
+        m_live.clear();
+}
+
+void
+Host::refresh()
+{
+        auto const tree = m_session.tree();
+        auto const first = !m_root;
+        m_shown_tree = tree;
+
+        /* The nodes that are shown: reachable, and not hidden. */
+        auto shown = std::set<uint32_t>{};
+        auto parents = std::map<uint32_t, uint32_t>{};
+        if (tree) {
+                auto todo = std::vector<uint32_t>{tree->root};
+                while (!todo.empty()) {
+                        auto const& node = *tree->get(todo.back());
+                        todo.pop_back();
+                        if (node.hidden)
+                                continue;
+                        shown.insert(node.id);
+                        todo.insert(todo.end(), node.children.begin(), node.children.end());
+                }
+                for (auto const& [id, node] : tree->nodes)
+                        for (auto const child : node->children)
+                                parents[child] = id;
+        }
+
+        /* The nodes have the text now, and having it in the terminal too
+         * would say everything twice. */
+        _vte_accessible_text_set_hidden(GTK_ACCESSIBLE_TEXT(m_widget),
+                                        !shown.empty() && !tree->supplement);
+
+        /* Take away nodes that went, or whose parent or role changed, while
+         * GTK still sees the tree as it was. Only the top of what goes needs
+         * an event. */
+        auto gone = std::set<uint32_t>{};
+        for (auto const& [id, object] : m_nodes)
+                if (!shown.contains(id) || platform_role(*tree->get(id)) != object->role ||
+                    parents[id] != object->parent_id)
+                        gone.insert(id);
+        for (auto const id : gone)
+                if (!gone.contains(m_nodes[id]->parent_id))
+                        set_hidden(m_nodes[id], true);
+        auto released = std::vector<VteOsc508Node*>{};
+        for (auto const id : gone) {
+                auto const object = m_nodes[id];
+                if (m_focused == object)
+                        m_focused = nullptr;
+                m_nodes.erase(id);
+                released.push_back(object);
+        }
+
+        if (shown.empty()) {
+                release_nodes(released);
+                drop_nodes();
+        } else {
+                auto added = std::set<uint32_t>{};
+                for (auto const id : shown) {
+                        if (m_nodes.contains(id))
+                                continue;
+                        m_nodes[id] = node_new(m_widget, *tree->get(id), parents[id]);
+                        added.insert(id);
+                }
+                m_root = m_nodes[tree->root];
+
+                /* Where the cells are, in widget pixels. Bounds are relative
+                 * to the program's region, if it has one (§7.5). */
+                auto const& t = *m_terminal;
+                auto const row = tree->region ?
+                        t.m_screen->cursor.row - long(tree->region->cursor) :
+                        long(t.m_screen->insert_delta);
+                auto const x = double(t.m_border.left);
+                auto const y = t.m_border.top + (row - t.m_screen->scroll_delta) * t.m_cell_height;
+                auto const whole = GdkRectangle{0, 0, gtk_widget_get_width(m_widget),
+                                                gtk_widget_get_height(m_widget)};
+                auto frames = std::map<uint32_t, GdkRectangle>{};
+                /* A node covers its bounds, or else what its children do, or
+                 * else everything. Returns whether anything says where it is. */
+                auto const frame_of = [&](auto const& self, uint32_t id) -> bool {
+                        auto const& node = *tree->get(id);
+                        auto bounded = false;
+                        auto frame = whole;
+                        for (auto const child : node.children) {
+                                if (!shown.contains(child) || !self(self, child))
+                                        continue;
+                                if (std::exchange(bounded, true))
+                                        gdk_rectangle_union(&frame, &frames[child], &frame);
+                                else
+                                        frame = frames[child];
+                        }
+                        if (node.bounds) {
+                                auto const [col, line, cols, lines] = *node.bounds;
+                                auto const edge = [](double v, int max) { return int(std::clamp(v, 0., double(max))); };
+                                auto const left = edge(std::floor(x + double(col) * t.m_cell_width), whole.width);
+                                auto const top = edge(std::floor(y + double(line) * t.m_cell_height), whole.height);
+                                auto const right = edge(std::ceil(x + (double(col) + cols) * t.m_cell_width), whole.width);
+                                auto const bottom = edge(std::ceil(y + (double(line) + lines) * t.m_cell_height), whole.height);
+                                frame = {left, top, right - left, bottom - top};
+                                bounded = true;
+                        }
+                        frames[id] = frame;
+                        return bounded;
+                };
+                frame_of(frame_of, tree->root);
+
+                /* Link the nodes up and bring them up to date. */
+                for (auto const& [id, object] : m_nodes) {
+                        auto const& node = *tree->get(id);
+                        object->first_child = nullptr;
+                        VteOsc508Node* last = nullptr;
+                        for (auto const child_id : node.children) {
+                                if (!shown.contains(child_id))
+                                        continue;
+                                auto const child = m_nodes[child_id];
+                                child->parent = object;
+                                child->next = nullptr;
+                                if (last)
+                                        last->next = GTK_ACCESSIBLE(child);
+                                else
+                                        object->first_child = child;
+                                last = child;
+                        }
+                }
+                m_root->parent = nullptr;
+                m_root->next = nullptr;
+                release_nodes(released);
+                /* From the root down, so that a node's parent is in place
+                 * before the node is. */
+                auto ordered = std::vector<uint32_t>{tree->root};
+                for (auto i = size_t{0}; i < ordered.size(); ++i)
+                        for (auto const child : tree->get(ordered[i])->children)
+                                if (shown.contains(child))
+                                        ordered.push_back(child);
+                for (auto const id : ordered) {
+                        auto const object = m_nodes[id];
+                        auto const parent = object->parent;
+                        auto const& frame = frames[id];
+                        auto const origin = parent ? frames[parent->id] : GdkRectangle{};
+                        object->bounds = {frame.x - origin.x, frame.y - origin.y, frame.width, frame.height};
+                        gtk_accessible_set_accessible_parent(GTK_ACCESSIBLE(object),
+                                                             parent ? GTK_ACCESSIBLE(parent) : GTK_ACCESSIBLE(m_widget),
+                                                             object->next);
+                        node_update(object, *tree, *tree->get(id));
+                }
+                for (auto const id : ordered)
+                        if (added.contains(id))
+                                set_hidden(m_nodes[id], false);
+
+                /* The focus is the focused node, or the item that a list
+                 * which keeps the focus says is current. If it's hidden, it's
+                 * the nearest node around it that isn't (§7.10, §11.2). */
+                auto focus = tree->focus;
+                auto const usable = shown.contains(focus);
+                while (focus != 0 && !shown.contains(focus))
+                        focus = parents[focus];
+                auto const& focused = *tree->get(focus != 0 ? focus : tree->root);
+                auto const active = usable && focused.active && shown.contains(*focused.active) ?
+                        focused.active : std::nullopt;
+                if (active && !focused.is_text_field())
+                        focus = *active;
+                update_focus(focus);
+
+                /* GTK can't tell AT-SPI about the current item of a text
+                 * field, so without this Orca says nothing as the user moves
+                 * through a list they're filtering. */
+                if (active && focused.is_text_field()) {
+                        auto said = Said{*active, {}};
+                        append_text(*tree, shown, *tree->get(*active), said.text);
+                        if (m_active_said != said) {
+                                if (!said.text.empty())
+                                        announce(said.text, false);
+                                m_active_said = std::move(said);
+                        }
+                } else {
+                        m_active_said.reset();
+                }
+
+                /* Live regions. What's there when a program appears isn't
+                 * news, unless it's an alert. */
+                auto live = std::map<uint32_t, std::string>{};
+                for (auto const id : shown) {
+                        auto const& node = *tree->get(id);
+                        auto const liveness = node.liveness();
+                        if (liveness == Live::eOFF)
+                                continue;
+                        auto& text = live[id];
+                        append_text(*tree, shown, node, text);
+                        auto const old = m_live.find(id);
+                        auto const news = old != m_live.end() ? old->second != text :
+                                !first || liveness == Live::eASSERTIVE;
+                        if (news && !text.empty())
+                                announce(text, liveness == Live::eASSERTIVE);
+                }
+                m_live = std::move(live);
+        }
+
+        for (auto const& announcement : m_session.take_announcements())
+                announce(announcement.text, announcement.assertive);
+}
+
+void
+Host::update_focus(std::optional<uint32_t> id)
+{
+        auto const target = id && *id != 0 && m_terminal->m_has_focus ? m_nodes[*id] : nullptr;
+        if (m_focused == target)
+                return;
+        auto const set = [](VteOsc508Node* node, bool focused) {
+                if (!node)
+                        return;
+                node->focused = focused;
+                gtk_accessible_update_platform_state(GTK_ACCESSIBLE(node),
+                                                     GTK_ACCESSIBLE_PLATFORM_STATE_FOCUSED);
+        };
+        set(m_focused, false);
+        set(target, true);
+        m_focused = target;
+}
+
+/* Only the terminal in use gets to speak. It speaks through the node with the
+ * focus: Orca handles an announcement with the script of the object it comes
+ * from, and drops it unless that's also the script of the focus. */
+void
+Host::announce(std::string const& text,
+               bool assertive)
+{
+        if (!m_terminal->m_has_focus)
+                return;
+        gtk_accessible_announce(m_focused ? GTK_ACCESSIBLE(m_focused) : GTK_ACCESSIBLE(m_widget),
+                                text.c_str(),
+                                assertive ? GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH :
+                                GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+}
+
+} // namespace vte::osc508

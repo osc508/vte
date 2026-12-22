@@ -250,6 +250,8 @@ Terminal::unset_widget() noexcept
 {
 #if WITH_A11Y && VTE_GTK == 3
         set_accessible(nullptr);
+#elif WITH_A11Y && VTE_GTK == 4
+        m_osc508.reset();
 #endif
 
         m_real_widget = nullptr;
@@ -7749,6 +7751,11 @@ Terminal::widget_focus_in()
 		invalidate_cursor_once();
                 maybe_feed_focus_event(true);
 	}
+
+#if WITH_A11Y && VTE_GTK == 4
+        if (m_osc508)
+                m_osc508->focus_changed();
+#endif
 }
 
 void
@@ -7778,6 +7785,11 @@ Terminal::widget_focus_out()
 
 	m_has_focus = false;
 	check_cursor_blink();
+
+#if WITH_A11Y && VTE_GTK == 4
+        if (m_osc508)
+                m_osc508->focus_changed();
+#endif
 }
 
 void
@@ -10857,6 +10869,11 @@ Terminal::reset(Terminal::ResetType type)
 
         if (from_api && !m_input_enabled)
                 return;
+
+#if WITH_A11Y && VTE_GTK == 4
+        if (m_osc508)
+                m_osc508->end();
+#endif
 
         auto const hard = type != ResetType::DECSTR;
         auto const clear_screen =
