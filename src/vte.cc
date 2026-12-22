@@ -5430,6 +5430,10 @@ Terminal::widget_key_press(vte::platform::KeyEvent const& event)
 		/* Unless it's a modifier key, hide the pointer. */
 		if (!modifier) {
                         set_pointer_autohidden(true);
+#if WITH_A11Y && VTE_GTK == 4
+                        if (m_osc508)
+                                m_osc508->key_pressed();
+#endif
 		}
 
 		/* We steal many keypad keys here. */

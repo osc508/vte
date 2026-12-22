@@ -50,6 +50,7 @@ public:
         void screen_changed(bool alternate_screen);
         void end();
         void focus_changed();
+        void key_pressed() noexcept { m_key_time = now(); }
 
 private:
         struct Said {
@@ -58,13 +59,27 @@ private:
                 bool operator==(Said const&) const = default;
         };
 
+        struct LiveText {
+                std::string text;
+                uint64_t time; /* when it was last announced */
+        };
+        struct Name {
+                uint32_t id;
+                std::string text;
+                std::string heard; /* the last one Orca took notice of */
+                uint64_t changed; /* 0 if there's nothing left to say */
+                uint64_t said;
+        };
+
         static uint64_t now() noexcept { return g_get_monotonic_time() / 1000; }
         static GtkAccessible* first_accessible_child(GtkAccessible* accessible);
         void after();
         void queue_refresh();
         void refresh();
+        void refresh_at(uint64_t time);
         void drop_nodes();
         void update_focus(std::optional<uint32_t> id);
+        void present_name(uint32_t id, std::string const& name);
         void announce(std::string const& text, bool assertive);
 
         GtkWidget* m_widget;
@@ -72,13 +87,17 @@ private:
         Session m_session{};
         unsigned m_poll_source{0};
         unsigned m_refresh_source{0};
+        unsigned m_later_source{0};
+        uint64_t m_later{0};
+        uint64_t m_key_time{0};
 
         std::shared_ptr<Tree const> m_shown_tree{};
         std::map<uint32_t, VteOsc508Node*> m_nodes{}; /* each holds a reference */
         VteOsc508Node* m_root{nullptr};
         VteOsc508Node* m_focused{nullptr};
         std::optional<Said> m_active_said{};
-        std::map<uint32_t, std::string> m_live{};
+        std::optional<Name> m_name{};
+        std::map<uint32_t, LiveText> m_live{};
 
 public:
         static void accessible_iface_init(GtkAccessibleInterface* iface);

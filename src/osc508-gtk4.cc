@@ -45,6 +45,7 @@ struct VteOsc508Node {
 
         uint32_t id;
         GtkAccessibleRole role;
+        unsigned kind;
         GtkATContext* at_context;
         /* Not references: the host unlinks nodes before they go. */
         GtkWidget* terminal;
@@ -55,7 +56,7 @@ struct VteOsc508Node {
         GdkRectangle bounds; /* relative to the parent */
         bool focusable;
         bool focused;
-        /* The text of text fields */
+        /* The text, if it has any to move through */
         char* text;
         unsigned length;
         unsigned caret;
@@ -218,9 +219,52 @@ node_accessible_text_init(GtkAccessibleTextInterface* iface)
         iface->get_selection = node_get_selection;
 }
 
+static gboolean
+node_set_current_value(GtkAccessibleRange*,
+                       double)
+{
+        return false;
+}
+
+static void
+node_accessible_range_init(GtkAccessibleRangeInterface* iface)
+{
+        iface->set_current_value = node_set_current_value;
+}
+
 G_DEFINE_TYPE_WITH_CODE(VteOsc508Node, vte_osc508_node, G_TYPE_OBJECT,
-                        G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE, node_accessible_init)
-                        G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE_TEXT, node_accessible_text_init))
+                        G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE, node_accessible_init))
+
+/* GTK decides by type whether an object has text or a number. Orca reads the
+ * text of one that has it, even if that's empty, rather than its name. So
+ * only nodes with either get the interface for it. */
+enum { KIND_TEXT = 1 << 0, KIND_RANGE = 1 << 1 };
+
+static GType
+node_type(unsigned kind)
+{
+        static GType types[4]{};
+        auto& type = types[kind];
+        if (kind == 0)
+                return vte_osc508_node_get_type();
+        if (type == 0) {
+                static char const* const names[] = {nullptr, "VteOsc508TextNode", "VteOsc508RangeNode", "VteOsc508TextRangeNode"};
+                type = g_type_register_static_simple(vte_osc508_node_get_type(), names[kind],
+                                                     sizeof(VteOsc508NodeClass), nullptr,
+                                                     sizeof(VteOsc508Node), nullptr, GTypeFlags(0));
+                if (kind & KIND_TEXT) {
+                        static auto const info = GInterfaceInfo{
+                                GInterfaceInitFunc(reinterpret_cast<void (*)(void)>(node_accessible_text_init)), nullptr, nullptr};
+                        g_type_add_interface_static(type, GTK_TYPE_ACCESSIBLE_TEXT, &info);
+                }
+                if (kind & KIND_RANGE) {
+                        static auto const info = GInterfaceInfo{
+                                GInterfaceInitFunc(reinterpret_cast<void (*)(void)>(node_accessible_range_init)), nullptr, nullptr};
+                        g_type_add_interface_static(type, GTK_TYPE_ACCESSIBLE_RANGE, &info);
+                }
+        }
+        return type;
+}
 
 static void
 vte_osc508_node_init(VteOsc508Node*)
@@ -339,6 +383,22 @@ platform_role(Node const& node)
         return it == map.end() ? GTK_ACCESSIBLE_ROLE_GROUP : it->second;
 }
 
+/* GTK gives a paragraph no name. Orca leaves out a row header's name if it has
+ * just said what's around it, but it does read its text. */
+static bool
+label_is_text(Node const& node)
+{
+        return node.role == "paragraph" || node.role == "rowheader";
+}
+
+static unsigned
+platform_kind(Node const& node)
+{
+        auto const text = label_is_text(node) || node.is_text_field() || node.role == "document" || node.role == "code" ||
+                node.role == "log";
+        return (text ? KIND_TEXT : 0) | (node.num ? KIND_RANGE : 0);
+}
+
 static bool
 is_focusable(Node const& node)
 {
@@ -372,6 +432,20 @@ platform_label(Tree const& tree,
         return std::nullopt;
 }
 
+static std::optional<std::string>
+platform_description(Tree const& tree,
+                     Node const& node)
+{
+        if (node.description)
+                return node.description;
+        auto text = std::string{};
+        for (auto const id : node.described_by)
+                if (auto const other = tree.get(id))
+                        if (auto const& part = other->label ? other->label : other->value; part && !part->empty())
+                                text += (text.empty() ? "" : " ") + *part;
+        return text.empty() ? std::nullopt : std::optional{text};
+}
+
 static void
 set_hidden(VteOsc508Node* self,
            bool hidden)
@@ -386,9 +460,10 @@ node_new(GtkWidget* terminal,
          Node const& node,
          uint32_t parent_id)
 {
-        auto const self = NODE(g_object_new(vte_osc508_node_get_type(), nullptr));
+        auto const self = NODE(g_object_new(node_type(platform_kind(node)), nullptr));
         self->id = node.id;
         self->role = platform_role(node);
+        self->kind = platform_kind(node);
         self->terminal = terminal;
         self->parent_id = parent_id;
         /* Until it's linked into the tree. Showing it says it was added. */
@@ -434,7 +509,7 @@ node_update(VteOsc508Node* self,
                 return v ? std::optional<int>{std::min(*v, uint32_t(G_MAXINT))} : std::nullopt;
         };
         property(GTK_ACCESSIBLE_PROPERTY_LABEL, platform_label(tree, node));
-        property(GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, node.description);
+        property(GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, platform_description(tree, node));
         property(GTK_ACCESSIBLE_PROPERTY_PLACEHOLDER, node.placeholder);
         property(GTK_ACCESSIBLE_PROPERTY_MULTI_LINE, flag(node.multiline));
         property(GTK_ACCESSIBLE_PROPERTY_MULTI_SELECTABLE, flag(node.multiselectable));
@@ -482,8 +557,8 @@ node_update(VteOsc508Node* self,
         self->focusable = is_focusable(node);
 
         /* A label's or button's value isn't text one can move through. */
-        auto const text = node.is_text_field() || platform_role(node) == GTK_ACCESSIBLE_ROLE_DOCUMENT ?
-                node.value.value_or("") : std::string{};
+        auto const text = !(self->kind & KIND_TEXT) ? std::string{} :
+                label_is_text(node) && node.label ? *node.label : node.value.value_or("");
         auto const text_changed = text != (self->text ? self->text : "");
         auto const old_length = self->length;
         auto const old_caret = self->caret;
@@ -512,19 +587,63 @@ node_update(VteOsc508Node* self,
         }
 }
 
-/* What a node and everything shown below it says */
+/* What a node and everything shown below it says. Live regions inside it are
+ * left out if they speak for themselves. */
 static void
 append_text(Tree const& tree,
             std::set<uint32_t> const& shown,
             Node const& node,
-            std::string& out)
+            std::string& out,
+            bool skip_live = false)
 {
         for (auto const part : {&node.label, &node.value})
                 if (*part && !(*part)->empty())
                         out += (out.empty() ? "" : ", ") + **part;
         for (auto const id : node.children)
-                if (shown.contains(id))
-                        append_text(tree, shown, *tree.get(id), out);
+                if (shown.contains(id) && !(skip_live && tree.get(id)->liveness() != Live::eOFF))
+                        append_text(tree, shown, *tree.get(id), out, skip_live);
+}
+
+/* Whether Orca would take a new name for the old one and say nothing. It
+ * compares them as Python's difflib does, and skips names that are 85% the
+ * same, such as those of numbered rows. */
+static bool
+orca_skips(std::string const& before,
+           std::string const& after)
+{
+        auto const fold = [](std::string const& str) {
+                auto const lower = g_utf8_strdown(str.c_str(), -1);
+                auto length = glong{0};
+                auto const chars = g_utf8_to_ucs4_fast(lower, -1, &length);
+                auto out = std::u32string(chars, chars + length);
+                g_free(chars);
+                g_free(lower);
+                return out;
+        };
+        auto const a = fold(before), b = fold(after);
+        if (a.empty() || b.empty())
+                return a == b;
+        if (a.size() > 500 || b.size() > 500)
+                return true;
+        auto const matching = [](auto const& self, std::u32string_view x, std::u32string_view y) -> size_t {
+                auto best = size_t{0}, at_x = size_t{0}, at_y = size_t{0};
+                auto lengths = std::vector<size_t>(y.size() + 1);
+                for (auto i = size_t{0}; i < x.size(); ++i)
+                        for (auto j = y.size(); j-- > 0; ) {
+                                lengths[j + 1] = x[i] == y[j] ? lengths[j] + 1 : 0;
+                                if (lengths[j + 1] > best) {
+                                        best = lengths[j + 1];
+                                        at_x = i + 1 - best;
+                                        at_y = j + 1 - best;
+                                }
+                        }
+                if (best == 0)
+                        return 0;
+                return best + self(self, x.substr(0, at_x), y.substr(0, at_y)) +
+                        self(self, x.substr(at_x + best), y.substr(at_y + best));
+        };
+        /* A little under Orca's limit: hearing a name twice beats not at all. */
+        return 2. * matching(matching, a, b) / (a.size() + b.size()) >= .84;
 }
 
 namespace vte::osc508 {
@@ -542,6 +661,7 @@ Host::~Host()
         g_object_set_data(G_OBJECT(m_widget), k_host_key, nullptr);
         g_clear_handle_id(&m_poll_source, g_source_remove);
         g_clear_handle_id(&m_refresh_source, g_source_remove);
+        g_clear_handle_id(&m_later_source, g_source_remove);
         drop_nodes();
 }
 
@@ -655,6 +775,23 @@ Host::queue_refresh()
         }, this, nullptr);
 }
 
+/* Looks again once something that was held back may be said. */
+void
+Host::refresh_at(uint64_t time)
+{
+        if (m_later_source != 0 && m_later <= time)
+                return;
+        g_clear_handle_id(&m_later_source, g_source_remove);
+        m_later = time;
+        auto const at = now();
+        m_later_source = g_timeout_add(time > at ? time - at : 0, [](void* data) -> gboolean {
+                auto const host = static_cast<Host*>(data);
+                host->m_later_source = 0;
+                host->queue_refresh();
+                return G_SOURCE_REMOVE;
+        }, this);
+}
+
 void
 Host::drop_nodes()
 {
@@ -665,6 +802,7 @@ Host::drop_nodes()
         m_root = m_focused = nullptr;
         release_nodes(nodes);
         m_active_said.reset();
+        m_name.reset();
         m_live.clear();
 }
 
@@ -704,6 +842,7 @@ Host::refresh()
         auto gone = std::set<uint32_t>{};
         for (auto const& [id, object] : m_nodes)
                 if (!shown.contains(id) || platform_role(*tree->get(id)) != object->role ||
+                    platform_kind(*tree->get(id)) != object->kind ||
                     parents[id] != object->parent_id)
                         gone.insert(id);
         for (auto const id : gone)
@@ -721,6 +860,11 @@ Host::refresh()
         if (shown.empty()) {
                 release_nodes(released);
                 drop_nodes();
+                /* The terminal had the focus all along, as far as GTK knows,
+                 * but a screen reader is still on a node that has gone. */
+                if (!first && m_terminal->m_has_focus)
+                        gtk_accessible_update_platform_state(GTK_ACCESSIBLE(m_widget),
+                                                             GTK_ACCESSIBLE_PLATFORM_STATE_FOCUSED);
         } else {
                 auto added = std::set<uint32_t>{};
                 for (auto const id : shown) {
@@ -744,6 +888,7 @@ Host::refresh()
                 auto frames = std::map<uint32_t, GdkRectangle>{};
                 /* A node covers its bounds, or else what its children do, or
                  * else everything. Returns whether anything says where it is. */
+                auto nowhere = std::vector<uint32_t>{};
                 auto const frame_of = [&](auto const& self, uint32_t id) -> bool {
                         auto const& node = *tree->get(id);
                         auto bounded = false;
@@ -767,9 +912,15 @@ Host::refresh()
                                 bounded = true;
                         }
                         frames[id] = frame;
+                        if (!bounded)
+                                nowhere.push_back(id);
                         return bounded;
                 };
-                frame_of(frame_of, tree->root);
+                /* If other nodes do say where they are, one that covers
+                 * everything would keep the pointer from finding them. */
+                if (frame_of(frame_of, tree->root))
+                        for (auto const id : nowhere)
+                                frames[id] = {};
 
                 /* Link the nodes up and bring them up to date. */
                 for (auto const& [id, object] : m_nodes) {
@@ -799,21 +950,6 @@ Host::refresh()
                         for (auto const child : tree->get(ordered[i])->children)
                                 if (shown.contains(child))
                                         ordered.push_back(child);
-                for (auto const id : ordered) {
-                        auto const object = m_nodes[id];
-                        auto const parent = object->parent;
-                        auto const& frame = frames[id];
-                        auto const origin = parent ? frames[parent->id] : GdkRectangle{};
-                        object->bounds = {frame.x - origin.x, frame.y - origin.y, frame.width, frame.height};
-                        gtk_accessible_set_accessible_parent(GTK_ACCESSIBLE(object),
-                                                             parent ? GTK_ACCESSIBLE(parent) : GTK_ACCESSIBLE(m_widget),
-                                                             object->next);
-                        node_update(object, *tree, *tree->get(id));
-                }
-                for (auto const id : ordered)
-                        if (added.contains(id))
-                                set_hidden(m_nodes[id], false);
-
                 /* The focus is the focused node, or the item that a list
                  * which keeps the focus says is current. If it's hidden, it's
                  * the nearest node around it that isn't (§7.10, §11.2). */
@@ -826,7 +962,34 @@ Host::refresh()
                         focused.active : std::nullopt;
                 if (active && !focused.is_text_field())
                         focus = *active;
+
+                /* What had the focus is updated once it has lost it, or its
+                 * new name would be said on the way out. */
+                auto const leaving = m_focused && m_focused->id != focus ? m_focused->id : 0;
+                for (auto const id : ordered) {
+                        auto const object = m_nodes[id];
+                        auto const parent = object->parent;
+                        auto const& frame = frames[id];
+                        auto const origin = parent ? frames[parent->id] : GdkRectangle{};
+                        object->bounds = {frame.x - origin.x, frame.y - origin.y, frame.width, frame.height};
+                        /* GTK registers a new node as it gets its parent, and
+                         * sends an empty name for one that's hidden, which is
+                         * what a screen reader then remembers. Before that it
+                         * keeps the name until the node is shown. */
+                        if (id != leaving)
+                                node_update(object, *tree, *tree->get(id));
+                        gtk_accessible_set_accessible_parent(GTK_ACCESSIBLE(object),
+                                                             parent ? GTK_ACCESSIBLE(parent) : GTK_ACCESSIBLE(m_widget),
+                                                             object->next);
+                }
+                for (auto const id : ordered)
+                        if (added.contains(id))
+                                set_hidden(m_nodes[id], false);
+
                 update_focus(focus);
+                if (leaving != 0)
+                        node_update(m_nodes[leaving], *tree, *tree->get(leaving));
+                present_name(focus, platform_label(*tree, *tree->get(focus != 0 ? focus : tree->root)).value_or(""));
 
                 /* GTK can't tell AT-SPI about the current item of a text
                  * field, so without this Orca says nothing as the user moves
@@ -845,19 +1008,31 @@ Host::refresh()
 
                 /* Live regions. What's there when a program appears isn't
                  * news, unless it's an alert. */
-                auto live = std::map<uint32_t, std::string>{};
+                auto live = std::map<uint32_t, LiveText>{};
                 for (auto const id : shown) {
                         auto const& node = *tree->get(id);
                         auto const liveness = node.liveness();
                         if (liveness == Live::eOFF)
                                 continue;
                         auto& text = live[id];
-                        append_text(*tree, shown, node, text);
+                        append_text(*tree, shown, node, text.text, true);
+                        auto const assertive = liveness == Live::eASSERTIVE;
                         auto const old = m_live.find(id);
-                        auto const news = old != m_live.end() ? old->second != text :
-                                !first || liveness == Live::eASSERTIVE;
-                        if (news && !text.empty())
-                                announce(text, liveness == Live::eASSERTIVE);
+                        if (old != m_live.end())
+                                text.time = old->second.time;
+                        auto const news = old != m_live.end() ? old->second.text != text.text :
+                                !first || assertive;
+                        if (!news || text.text.empty())
+                                continue;
+                        /* No more than a few times a second (§12.7), and then
+                         * the latest. */
+                        if (!assertive && text.time + 500 > now()) {
+                                refresh_at(text.time + 500);
+                                text.text = old->second.text;
+                                continue;
+                        }
+                        text.time = now();
+                        announce(text.text, assertive);
                 }
                 m_live = std::move(live);
         }
@@ -882,6 +1057,39 @@ Host::update_focus(std::optional<uint32_t> id)
         set(m_focused, false);
         set(target, true);
         m_focused = target;
+}
+
+/* When the focused node gets another name, the user has to hear it (§11.2).
+ * Orca says so by itself, unless the name is much like the one before. */
+void
+Host::present_name(uint32_t id,
+                   std::string const& name)
+{
+        if (!m_name || m_name->id != id) {
+                m_name = Name{id, name, name, 0, 0};
+                return;
+        }
+        if (m_name->text != name) {
+                m_name->text = name;
+                if (!orca_skips(m_name->heard, name)) {
+                        m_name->heard = name;
+                        m_name->changed = 0;
+                        m_name->said = now();
+                } else if (m_name->changed == 0) {
+                        m_name->changed = now();
+                }
+        }
+        if (m_name->changed == 0 || name.empty())
+                return;
+        /* A moment for it to settle. A name that keeps changing while the user
+         * does nothing is only said now and then. */
+        auto const gap = m_key_time > m_name->said ? 500 : 5000;
+        auto const due = std::max(m_name->changed + 150, m_name->said != 0 ? m_name->said + gap : 0);
+        if (now() < due)
+                return refresh_at(due);
+        m_name->changed = 0;
+        m_name->said = now();
+        announce(name, false);
 }
 
 /* Only the terminal in use gets to speak. It speaks through the node with the
