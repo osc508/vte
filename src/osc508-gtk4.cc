@@ -805,6 +805,8 @@ Host::drop_nodes()
                 nodes.push_back(node);
         m_nodes.clear();
         m_root = m_focused = nullptr;
+        if (auto const left = std::exchange(m_left, nullptr))
+                nodes.push_back(left);
         release_nodes(nodes);
         m_active_said.reset();
         m_name.reset();
@@ -816,6 +818,27 @@ Host::refresh()
 {
         auto const tree = m_session.tree();
         auto const first = !m_root;
+
+        /* Programs take their tree away before they clear the screen, and
+         * Orca would read what they had drawn. So the last tree stays for a
+         * moment. */
+        if (tree || first) {
+                m_end = 0;
+        } else {
+                if (m_end == 0)
+                        m_end = now() + 300;
+                if (now() < m_end) {
+                        refresh_at(m_end);
+                        for (auto const& announcement : m_session.take_announcements())
+                                announce(announcement.text, announcement.assertive);
+                        return;
+                }
+                m_end = 0;
+        }
+
+        auto const was = m_focused ? m_focused->id : 0;
+        auto const was_node = was != 0 && m_shown_tree ? m_shown_tree->get(was) : nullptr;
+        auto const was_checked = was_node ? was_node->checked : std::nullopt;
         m_shown_tree = tree;
 
         /* The nodes that are shown: reachable, and not hidden. */
@@ -854,6 +877,7 @@ Host::refresh()
                 if (!gone.contains(m_nodes[id]->parent_id))
                         set_hidden(m_nodes[id], true);
         auto released = std::vector<VteOsc508Node*>{};
+        auto const had_focus = m_focused;
         for (auto const id : gone) {
                 auto const object = m_nodes[id];
                 if (m_focused == object)
@@ -861,6 +885,35 @@ Host::refresh()
                 m_nodes.erase(id);
                 released.push_back(object);
         }
+
+        /* A screen reader compares where the focus was with where it is now,
+         * and only says what's new around it. By the time it does, the node
+         * that had the focus can be gone, such as an item that was filtered
+         * out or scrolled away, and then it reads the window's title and
+         * everything else around the new one again. So it stays for a moment,
+         * out of sight, in what's left of where it was. */
+        auto const leaves = had_focus && !m_focused && !shown.empty();
+        if (m_left && (leaves || now() >= m_left_until ||
+                       (m_left->parent && gone.contains(m_left->parent->id) &&
+                        !m_nodes.contains(m_left->parent->id))))
+                released.push_back(std::exchange(m_left, nullptr));
+        if (leaves) {
+                std::erase(released, had_focus);
+                auto parent = had_focus->parent;
+                while (parent && std::ranges::find(released, parent) != released.end())
+                        parent = parent->parent;
+                m_left = had_focus;
+                m_left_until = now() + 1000;
+                set_hidden(m_left, true);
+                m_left->parent = parent;
+                m_left->first_child = nullptr;
+                m_left->next = nullptr;
+                gtk_accessible_set_accessible_parent(GTK_ACCESSIBLE(m_left),
+                                                     parent ? GTK_ACCESSIBLE(parent) : GTK_ACCESSIBLE(m_widget),
+                                                     nullptr);
+        }
+        if (m_left)
+                refresh_at(m_left_until);
 
         if (shown.empty()) {
                 release_nodes(released);
@@ -1011,6 +1064,11 @@ Host::refresh()
                         m_active_said.reset();
                 }
 
+                /* Ticking an item often changes a count too. A screen reader
+                 * says the count first, unless it comes a little later. */
+                if (was != 0 && was == focus && tree->get(focus)->checked != was_checked)
+                        m_quiet_until = now() + 150;
+
                 /* Live regions. What's there when a program appears isn't
                  * news, unless it's an alert. */
                 auto live = std::map<uint32_t, LiveText>{};
@@ -1031,9 +1089,13 @@ Host::refresh()
                                 continue;
                         /* No more than a few times a second (§12.7), and then
                          * the latest. */
-                        if (!assertive && text.time + 500 > now()) {
-                                refresh_at(text.time + 500);
-                                text.text = old->second.text;
+                        auto const due = std::max(text.time + 500, m_quiet_until);
+                        if (!assertive && due > now()) {
+                                refresh_at(due);
+                                if (old != m_live.end())
+                                        text.text = old->second.text;
+                                else
+                                        live.erase(id);
                                 continue;
                         }
                         text.time = now();

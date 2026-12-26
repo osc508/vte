@@ -88,6 +88,13 @@ private:
         unsigned m_poll_source{0};
         unsigned m_refresh_source{0};
         unsigned m_later_source{0};
+        /* The node that had the focus and went, until when */
+        VteOsc508Node* m_left{nullptr};
+        uint64_t m_left_until{0};
+        /* Until when only alerts are announced */
+        uint64_t m_quiet_until{0};
+        /* The tree is gone, and until when the last one stays */
+        uint64_t m_end{0};
         uint64_t m_later{0};
         uint64_t m_key_time{0};
 
