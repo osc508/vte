@@ -30,6 +30,13 @@ a11y_gtk3_sources = files(
 a11y_gtk4_sources = files(
   'vteaccess-gtk4.cc',
   'vteaccess-gtk4.h',
+  'osc508-gtk4.cc',
+  'osc508-gtk4.hh',
+)
+
+osc508_sources = files(
+  'osc508.cc',
+  'osc508.hh',
 )
 
 base16_sources = files(
@@ -510,11 +517,11 @@ if get_option('gtk4')
 
   libvte_gtk4_sources = libvte_common_sources + libvte_gtk4_public_headers + libvte_gtk4_enum_sources + libvte_gtk4_resources_sources + graphene_glue_sources + libvte_gtk4_drawing_sources + minifont_coverage_gtk4_sources
   libvte_gtk4_cppflags = libvte_common_cppflags + gtk4_version_cppflags + ['-DVTE_GTK=4',] + release_args
-  libvte_gtk4_deps = libvte_common_deps + [gtk4_dep,]
+  libvte_gtk4_deps = libvte_common_deps + [gtk4_dep, json_dep,]
   libvte_gtk4_public_deps = libvte_common_public_deps + [gtk4_dep,]
 
   if get_option('a11y')
-    libvte_gtk4_sources += a11y_gtk4_sources
+    libvte_gtk4_sources += a11y_gtk4_sources + osc508_sources
   endif
 
   libvte_gtk4 = shared_library(
@@ -1044,6 +1051,22 @@ test_unicode_width = executable(
 
 test_units += [test_unicode_width,]
 
+# Runs the shared examples of the OSC 508 specification. The files in
+# osc508-tests are copied unchanged from tests/ in
+# https://github.com/osc508/spec, and are under the MIT licence.
+
+test_osc508 = executable(
+  'test-osc508',
+  sources: config_sources + debug_sources + parser_sources + utf8_sources + osc508_sources + files('osc508-test.cc'),
+  dependencies: [fast_float_dep, fmt_dep, glib_dep, json_dep, simdutf_dep],
+  include_directories: top_inc,
+  install: false,
+)
+
+test_units_with_args = [
+  [test_osc508, files('osc508-tests/updates.json', 'osc508-tests/messages.json')],
+]
+
 test_utf8_sources = config_sources + utf8_sources + files(
   'utf8-test.cc',
 )
@@ -1114,6 +1137,16 @@ foreach test: test_units
     test,
     env: test_env,
     timeout: 600, # See issue vte#120
+  )
+endforeach
+
+foreach test: test_units_with_args
+  test(
+    test[0].name(),
+    test[0],
+    args: test[1],
+    env: test_env,
+    timeout: 600,
   )
 endforeach
 

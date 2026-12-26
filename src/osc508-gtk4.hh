@@ -1,0 +1,113 @@
+/*
+ * Copyright © 2026 Henry Catalini Smith
+ *
+ * This library is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this library.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#pragma once
+
+#include <gtk/gtk.h>
+
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include "osc508.hh"
+
+namespace vte::terminal { class Terminal; }
+
+struct VteOsc508Node;
+
+namespace vte::osc508 {
+
+/* Connects a terminal's output to an OSC 508 session, and presents the tree
+ * a program describes its interface with to assistive technologies, as
+ * GtkAccessible objects under the terminal widget.
+ */
+class Host {
+public:
+        Host(GtkWidget* widget, vte::terminal::Terminal* terminal);
+        ~Host();
+        Host(Host const&) = delete;
+        Host& operator=(Host const&) = delete;
+
+        /* What happens in the terminal */
+        int mode_value(int mode) const noexcept { return m_session.mode_value(mode); }
+        void set_mode(int mode, bool set, bool alternate_screen);
+        void sequence(std::string_view str, size_t length);
+        void screen_changed(bool alternate_screen);
+        void end();
+        void focus_changed();
+        void key_pressed() noexcept { m_key_time = now(); }
+
+private:
+        struct Said {
+                uint32_t id;
+                std::string text;
+                bool operator==(Said const&) const = default;
+        };
+
+        struct LiveText {
+                std::string text;
+                uint64_t time; /* when it was last announced */
+        };
+        struct Name {
+                uint32_t id;
+                std::string text;
+                std::string heard; /* the last one Orca took notice of */
+                uint64_t changed; /* 0 if there's nothing left to say */
+                uint64_t said;
+        };
+
+        static uint64_t now() noexcept { return g_get_monotonic_time() / 1000; }
+        static GtkAccessible* first_accessible_child(GtkAccessible* accessible);
+        void after();
+        void queue_refresh();
+        void refresh();
+        void refresh_at(uint64_t time);
+        void drop_nodes();
+        void update_focus(std::optional<uint32_t> id);
+        void present_name(uint32_t id, std::string const& name);
+        void announce(std::string const& text, bool assertive);
+
+        GtkWidget* m_widget;
+        vte::terminal::Terminal* m_terminal;
+        Session m_session{};
+        unsigned m_poll_source{0};
+        unsigned m_refresh_source{0};
+        unsigned m_later_source{0};
+        /* The node that had the focus and went, until when */
+        VteOsc508Node* m_left{nullptr};
+        uint64_t m_left_until{0};
+        /* Until when only alerts are announced */
+        uint64_t m_quiet_until{0};
+        /* The tree is gone, and until when the last one stays */
+        uint64_t m_end{0};
+        uint64_t m_later{0};
+        uint64_t m_key_time{0};
+
+        std::shared_ptr<Tree const> m_shown_tree{};
+        std::map<uint32_t, VteOsc508Node*> m_nodes{}; /* each holds a reference */
+        VteOsc508Node* m_root{nullptr};
+        VteOsc508Node* m_focused{nullptr};
+        std::optional<Said> m_active_said{};
+        std::optional<Name> m_name{};
+        std::map<uint32_t, LiveText> m_live{};
+
+public:
+        static void accessible_iface_init(GtkAccessibleInterface* iface);
+};
+
+} // namespace vte::osc508

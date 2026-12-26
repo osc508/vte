@@ -410,6 +410,10 @@ Terminal::set_mode_private(int mode,
                                 clear_screen();
 
                         switch_normal_screen();
+#if WITH_A11Y && VTE_GTK == 4
+                        if (m_osc508)
+                                m_osc508->screen_changed(false);
+#endif
 
                         if (mode == vte::terminal::modes::Private::eXTERM_OPT_ALTBUF_SAVE_CURSOR)
                                 restore_cursor();
@@ -468,6 +472,14 @@ Terminal::set_mode_private(vte::parser::Sequence const& seq,
         auto const n_params = seq.size();
         for (unsigned int i = 0; i < n_params; i = seq.next(i)) {
                 auto const param = seq.collect1(i);
+
+#if WITH_A11Y && VTE_GTK == 4
+                if (m_osc508 && vte::osc508::Session::is_mode(param)) {
+                        m_osc508->set_mode(param, set, m_screen == &m_alternate_screen);
+                        continue;
+                }
+#endif
+
                 auto const mode = m_modes_private.mode_from_param(param);
 
                 _vte_debug_print(vte::debug::category::MODES,
@@ -1829,6 +1841,11 @@ Terminal::set_current_shell_integration_mode(vte::parser::Sequence const& seq,
 {
         if (token != endtoken && token.size_remaining() > 0) {
                 std::string mode = *token;
+#if WITH_A11Y && VTE_GTK == 4
+                /* The program that sent a tree has gone. */
+                if (m_osc508 && (mode == "A" || mode == "D"))
+                        m_osc508->end();
+#endif
                 if (mode == "A") {
                         m_defaults.attr.set_shellintegration(ShellIntegrationMode::ePROMPT);
                 } else if (mode == "B") {
@@ -4677,6 +4694,11 @@ Terminal::DECRQM_DEC(vte::parser::Sequence const& seq)
         case vte::terminal::modes::Private::eALWAYS_RESET: value = 4; break;
         default: assert(mode >= 0); value = m_modes_private.get(mode) ? 1 : 2; break;
         }
+
+#if WITH_A11Y && VTE_GTK == 4
+        if (m_osc508 && vte::osc508::Session::is_mode(param))
+                value = m_osc508->mode_value(param);
+#endif
 
         _vte_debug_print(vte::debug::category::MODES,
                          "Reporting private mode {} ({}) is {}",
@@ -8005,6 +8027,14 @@ try
 
         case VTE_OSC_XTERM_RESET_COLOR_HIGHLIGHT_FG:
                 reset_color(ColorPaletteIndex::highlight_fg(), ColorSource::Escape);
+                break;
+
+        case VTE_OSC_SEMANTIC_TREE:
+#if WITH_A11Y && VTE_GTK == 4
+                if (m_osc508 && it != cend)
+                        m_osc508->sequence(it.string_view_remaining(),
+                                           2 + str.size() + (seq.terminator() == 7 ? 1 : 2));
+#endif
                 break;
 
         case VTE_OSC_VTE_TERMPROP:
