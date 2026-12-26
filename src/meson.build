@@ -1051,8 +1051,9 @@ test_unicode_width = executable(
 
 test_units += [test_unicode_width,]
 
-# Runs the shared examples of the OSC 508 specification, which are not copied
-# here: test-osc508 updates.json messages.json
+# Runs the shared examples of the OSC 508 specification. The files in
+# osc508-tests are copied unchanged from tests/ in
+# https://github.com/osc508/spec, and are under the MIT licence.
 
 test_osc508 = executable(
   'test-osc508',
@@ -1061,6 +1062,10 @@ test_osc508 = executable(
   include_directories: top_inc,
   install: false,
 )
+
+test_units_with_args = [
+  [test_osc508, files('osc508-tests/updates.json', 'osc508-tests/messages.json')],
+]
 
 test_utf8_sources = config_sources + utf8_sources + files(
   'utf8-test.cc',
@@ -1132,6 +1137,16 @@ foreach test: test_units
     test,
     env: test_env,
     timeout: 600, # See issue vte#120
+  )
+endforeach
+
+foreach test: test_units_with_args
+  test(
+    test[0].name(),
+    test[0],
+    args: test[1],
+    env: test_env,
+    timeout: 600,
   )
 endforeach
 

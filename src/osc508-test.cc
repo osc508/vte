@@ -16,7 +16,7 @@
  */
 
 /* Runs the shared examples of https://github.com/osc508/spec (tests/) through
- * VTE's own parser: osc508-test updates.json messages.json */
+ * VTE's own parser: test-osc508 updates.json messages.json */
 
 #include "config.h"
 
