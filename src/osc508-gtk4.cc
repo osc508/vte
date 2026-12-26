@@ -817,6 +817,15 @@ void
 Host::refresh()
 {
         auto const tree = m_session.tree();
+
+        /* A tree that comes while the last one is kept is another program's.
+         * Its nodes can have the same ids, and a screen reader wouldn't notice
+         * that a new dialog has taken the place of the old one. */
+        if (tree && m_end != 0 && m_root) {
+                set_hidden(m_root, true);
+                drop_nodes();
+        }
+
         auto const first = !m_root;
 
         /* Programs take their tree away before they clear the screen, and
