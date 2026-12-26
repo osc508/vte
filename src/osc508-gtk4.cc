@@ -557,8 +557,9 @@ node_update(VteOsc508Node* self,
         self->focusable = is_focusable(node);
 
         /* A label's or button's value isn't text one can move through. */
-        auto const text = !(self->kind & KIND_TEXT) ? std::string{} :
-                label_is_text(node) && node.label ? *node.label : node.value.value_or("");
+        auto const value = self->kind & KIND_TEXT ? node.value.value_or("") : std::string{};
+        auto const label = label_is_text(node) ? node.label.value_or("") : std::string{};
+        auto const text = label + (label.empty() || value.empty() ? "" : " ") + value;
         auto const text_changed = text != (self->text ? self->text : "");
         auto const old_length = self->length;
         auto const old_caret = self->caret;
@@ -573,8 +574,12 @@ node_update(VteOsc508Node* self,
                 self->text = g_strdup(text.c_str());
                 self->length = g_utf8_strlen(self->text, -1);
         }
-        auto const anchor = node.sel ? std::min(node.sel->anchor, self->length) : self->length;
-        self->caret = node.sel ? std::min(node.sel->focus, self->length) : self->length;
+        /* The value, which sel counts in, comes last in the text. */
+        auto const value_length = uint32_t(g_utf8_strlen(value.c_str(), -1));
+        auto const value_start = self->length - value_length;
+        auto const offset = [&](uint32_t v) { return value_start + std::min(v, value_length); };
+        auto const anchor = node.sel ? offset(node.sel->anchor) : self->length;
+        self->caret = node.sel ? offset(node.sel->focus) : self->length;
         self->sel_start = std::min(anchor, self->caret);
         self->sel_end = std::max(anchor, self->caret);
         if (is_text) {
