@@ -56,6 +56,7 @@ struct VteOsc508Node {
         GdkRectangle bounds; /* relative to the parent */
         bool focusable;
         bool focused;
+        bool describes; /* another node, which GTK has been told */
         /* The text, if it has any to move through */
         char* text;
         unsigned length;
@@ -432,6 +433,13 @@ platform_label(Tree const& tree,
         return std::nullopt;
 }
 
+/* What a node adds to the description of one that it describes. */
+static std::string
+describing_text(Node const& node)
+{
+        return (node.label ? node.label : node.value).value_or("");
+}
+
 static std::optional<std::string>
 platform_description(Tree const& tree,
                      Node const& node)
@@ -441,9 +449,33 @@ platform_description(Tree const& tree,
         auto text = std::string{};
         for (auto const id : node.described_by)
                 if (auto const other = tree.get(id))
-                        if (auto const& part = other->label ? other->label : other->value; part && !part->empty())
-                                text += (text.empty() ? "" : " ") + *part;
+                        if (auto const part = describing_text(*other); !part.empty())
+                                text += (text.empty() ? "" : " ") + part;
         return text.empty() ? std::nullopt : std::optional{text};
+}
+
+/* The texts to tell GTK a node is described by. Orca reads the loose text in a
+ * dialog as it opens, and only leaves out what it knows belongs to something.
+ *
+ * GTK then makes the description out of theirs and ignores the node's own. So
+ * there are none if that would come out differently from the above. */
+static std::vector<uint32_t>
+describing_nodes(Tree const& tree,
+                 std::set<uint32_t> const& shown,
+                 Node const& node)
+{
+        auto ids = std::vector<uint32_t>{};
+        if (node.description)
+                return ids;
+        for (auto const id : node.described_by) {
+                auto const other = tree.get(id);
+                if (!other || describing_text(*other).empty())
+                        continue;
+                if (!shown.contains(id) || other->role != "text" || platform_description(tree, *other))
+                        return {};
+                ids.push_back(id);
+        }
+        return ids;
 }
 
 static void
@@ -490,6 +522,24 @@ release_nodes(std::vector<VteOsc508Node*> const& nodes)
 }
 
 static void
+node_set_described_by(VteOsc508Node* self,
+                      std::vector<VteOsc508Node*> const& nodes)
+{
+        if (nodes.empty())
+                return gtk_accessible_reset_relation(GTK_ACCESSIBLE(self), GTK_ACCESSIBLE_RELATION_DESCRIBED_BY);
+        GList* list = nullptr;
+        for (auto const node : nodes)
+                list = g_list_append(list, node);
+        auto relation = GTK_ACCESSIBLE_RELATION_DESCRIBED_BY;
+        GValue value = G_VALUE_INIT;
+        g_value_init(&value, GTK_ACCESSIBLE_LIST);
+        g_value_take_boxed(&value, gtk_accessible_list_new_from_list(list));
+        gtk_accessible_update_relation_value(GTK_ACCESSIBLE(self), 1, &relation, &value);
+        g_value_unset(&value);
+        g_list_free(list);
+}
+
+static void
 node_update(VteOsc508Node* self,
             Tree const& tree,
             Node const& node)
@@ -509,7 +559,9 @@ node_update(VteOsc508Node* self,
                 return v ? std::optional<int>{std::min(*v, uint32_t(G_MAXINT))} : std::nullopt;
         };
         property(GTK_ACCESSIBLE_PROPERTY_LABEL, platform_label(tree, node));
-        property(GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, platform_description(tree, node));
+        /* Orca doesn't say a description that's the same as the name. */
+        property(GTK_ACCESSIBLE_PROPERTY_DESCRIPTION,
+                 self->describes ? describing_text(node) : platform_description(tree, node));
         property(GTK_ACCESSIBLE_PROPERTY_PLACEHOLDER, node.placeholder);
         property(GTK_ACCESSIBLE_PROPERTY_MULTI_LINE, flag(node.multiline));
         property(GTK_ACCESSIBLE_PROPERTY_MULTI_SELECTABLE, flag(node.multiselectable));
@@ -1029,6 +1081,25 @@ Host::refresh()
                         focused.active : std::nullopt;
                 if (active && !focused.is_text_field())
                         focus = *active;
+
+                /* Before anything else is updated: a description that changes
+                 * is read from the nodes it comes from. */
+                auto describing = std::set<uint32_t>{};
+                for (auto const id : ordered) {
+                        auto nodes = std::vector<VteOsc508Node*>{};
+                        for (auto const other : describing_nodes(*tree, shown, *tree->get(id))) {
+                                describing.insert(other);
+                                nodes.push_back(m_nodes[other]);
+                        }
+                        node_set_described_by(m_nodes[id], nodes);
+                }
+                for (auto const& [id, object] : m_nodes) {
+                        object->describes = describing.contains(id);
+                        if (object->describes)
+                                gtk_accessible_update_property(GTK_ACCESSIBLE(object),
+                                                               GTK_ACCESSIBLE_PROPERTY_DESCRIPTION,
+                                                               describing_text(*tree->get(id)).c_str(), -1);
+                }
 
                 /* What had the focus is updated once it has lost it, or its
                  * new name would be said on the way out. */
