@@ -62,6 +62,7 @@ struct VteOsc508Node {
         unsigned length;
         unsigned caret;
         unsigned sel_start, sel_end;
+        bool has_caret;
 };
 
 struct VteOsc508NodeClass {
@@ -174,8 +175,12 @@ node_get_contents(GtkAccessibleText* accessible,
         return node_slice(NODE(accessible), start, end);
 }
 
-/* Fields hold a line or a few, so anything longer than a character is the
- * whole text, which is what Orca reads for a field anyway. */
+/* A screen reader asks for the line, word or sentence that the caret has moved
+ * to. As in GTK's own text view, a word or sentence runs up to the next one,
+ * all of them stop at the end of the line, and a line is given without its
+ * newline.
+ *
+ * Text without a caret has no current line, so all of it is given for one. */
 static GBytes*
 node_get_contents_at(GtkAccessibleText* accessible,
                      unsigned offset,
@@ -184,9 +189,42 @@ node_get_contents_at(GtkAccessibleText* accessible,
                      unsigned* end)
 {
         auto const self = NODE(accessible);
-        auto const character = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER;
-        *start = character ? std::min(offset, self->length) : 0;
-        *end = character ? std::min(*start + 1, self->length) : self->length;
+        offset = std::min(offset, self->length);
+        *start = offset;
+        *end = std::min(offset + 1, self->length);
+        if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER)
+                return node_slice(self, *start, *end);
+
+        auto const unit = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ||
+                granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_SENTENCE;
+        auto first = 0u, last = self->length;
+        if (unit || self->has_caret) {
+                auto const chars = g_utf8_to_ucs4_fast(self->text ? self->text : "", -1, nullptr);
+                for (first = offset; first > 0 && chars[first - 1] != '\n'; --first) {}
+                for (last = offset; last < self->length && chars[last] != '\n'; ++last) {}
+                g_free(chars);
+        }
+        if (!unit || first == last) {
+                *start = first;
+                *end = last;
+                return node_slice(self, *start, *end);
+        }
+
+        auto const line = g_utf8_substring(self->text, first, last);
+        auto attrs = std::vector<PangoLogAttr>(last - first + 1);
+        pango_get_log_attrs(line, -1, -1, pango_language_get_default(), attrs.data(), int(attrs.size()));
+        g_free(line);
+        auto const begins = [&](unsigned at) -> bool {
+                auto const& attr = attrs[at - first];
+                return granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ? attr.is_word_start : attr.is_sentence_start;
+        };
+        /* At the end of the line, it's the last one. */
+        *start = std::min(offset, last - 1);
+        *end = *start + 1;
+        while (*start > first && !begins(*start))
+                --*start;
+        while (*end < last && !begins(*end))
+                ++*end;
         return node_slice(self, *start, *end);
 }
 
@@ -626,6 +664,7 @@ node_update(VteOsc508Node* self,
                 self->text = g_strdup(text.c_str());
                 self->length = g_utf8_strlen(self->text, -1);
         }
+        self->has_caret = is_text || node.sel;
         /* The value, which sel counts in, comes last in the text. */
         auto const value_length = uint32_t(g_utf8_strlen(value.c_str(), -1));
         auto const value_start = self->length - value_length;
