@@ -42,7 +42,7 @@ to_json(Node const& n)
                       {"controls", n.controls}, {"actions", n.actions},
                       {"busy", n.busy}, {"disabled", n.disabled}, {"hidden", n.hidden},
                       {"required", n.required}, {"invalid", n.invalid},
-                      {"protected", n.is_protected}, {"multiline", n.multiline},
+                      {"protected", n.is_protected}, {"secret", n.is_protected}, {"multiline", n.multiline},
                       {"multiselectable", n.multiselectable}, {"readonly", n.readonly}};
         auto const put = [&](char const* name, auto const& v) { if (v) j[name] = *v; };
         put("label", n.label); put("value", n.value); put("description", n.description);
@@ -51,13 +51,13 @@ to_json(Node const& n)
         put("num", n.num); put("min", n.min); put("max", n.max); put("step", n.step);
         put("pos", n.pos); put("size", n.size); put("level", n.level);
         put("rows", n.rows); put("cols", n.cols); put("row", n.row); put("col", n.col);
-        put("active", n.active); put("bounds", n.bounds);
+        put("active", n.active); put("active_descendant", n.active); put("bounds", n.bounds);
         if (n.checked)
                 j["checked"] = *n.checked == Checked::eMIXED ? json("mixed") : json(*n.checked == Checked::eTRUE);
         if (n.live)
                 j["live"] = *n.live == Live::eOFF ? "off" : *n.live == Live::ePOLITE ? "polite" : "assertive";
         if (n.sel)
-                j["sel"] = {{"anchor", n.sel->anchor}, {"focus", n.sel->focus}};
+                j["sel"] = j["selection"] = {{"anchor", n.sel->anchor}, {"focus", n.sel->focus}};
         for (auto const& [id, label] : n.custom_actions)
                 j["custom_actions"].push_back({{"id", id}, {"label", label}});
         return j;
@@ -168,6 +168,33 @@ check_messages(json const& cases)
         return failed;
 }
 
+/* Three fields have new names since draft 0.3.22, and the old ones still work. */
+static int
+check_names()
+{
+        auto failed = 0;
+        auto const expect = [&](std::string const& fields, json const& want) {
+                auto const update = R"({"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[{"id":1,"role":"combobox","value":"ab",)" + fields + "}]}";
+                auto const r = apply_update(nullptr, update);
+                if (!r.tree || !matches(want, to_json(*r.tree->nodes.at(1)))) {
+                        fmt::println("FAIL names: {}", fields);
+                        ++failed;
+                }
+        };
+        auto const want = json{{"active", 7}, {"sel", {{"anchor", 1}, {"focus", 2}}}};
+        expect(R"("active_descendant":7,"selection":{"anchor":1,"focus":2})", want);
+        expect(R"("active":7,"sel":{"anchor":1,"focus":2})", want);
+        /* The new name wins. */
+        expect(R"("active_descendant":7,"active":8,"selection":{"anchor":1,"focus":2},"sel":{"anchor":0,"focus":0})", want);
+        /* Either one hides a password, whatever the other says. */
+        auto const hidden = json{{"protected", true}, {"value", nullptr}};
+        expect(R"("secret":true)", hidden);
+        expect(R"("secret":"no")", hidden);
+        expect(R"("secret":true,"protected":false)", hidden);
+        expect(R"("secret":false,"protected":true)", hidden);
+        return failed;
+}
+
 int
 main(int argc, char* argv[])
 {
@@ -175,7 +202,7 @@ main(int argc, char* argv[])
                 return 2;
         auto updates = std::ifstream{argv[1]}, messages = std::ifstream{argv[2]};
         auto const u = json::parse(updates), m = json::parse(messages);
-        auto const failed = check_updates(u) + check_messages(m);
+        auto const failed = check_updates(u) + check_messages(m) + check_names();
         fmt::println("{} updates, {} messages, {} failed", u.size(), m.size(), failed);
         return failed ? 1 : 0;
 }
