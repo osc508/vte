@@ -758,6 +758,7 @@ Host::~Host()
         g_clear_handle_id(&m_poll_source, g_source_remove);
         g_clear_handle_id(&m_refresh_source, g_source_remove);
         g_clear_handle_id(&m_later_source, g_source_remove);
+        g_clear_handle_id(&m_hold_source, g_source_remove);
         drop_nodes();
 }
 
@@ -785,6 +786,47 @@ Host::accessible_iface_init(GtkAccessibleInterface* iface)
         iface->get_first_accessible_child = first_accessible_child;
 }
 
+/* Only a program that can describe itself asks about the mode. Many draw
+ * their interface before they read the answer, so what they draw waits a
+ * moment for the description. */
+int
+Host::report_mode(int mode)
+{
+        if (mode == Session::k_mode_session && !m_session.enabled()) {
+                m_held_until = now() + 500;
+                hold_text();
+        }
+        return m_session.mode_value(mode);
+}
+
+bool
+Host::holds_text() const noexcept
+{
+        return now() < m_held_until;
+}
+
+/* Reports the text once the wait is over, if no tree came. */
+void
+Host::hold_text()
+{
+        g_clear_handle_id(&m_hold_source, g_source_remove);
+        auto const at = now();
+        m_hold_source = g_timeout_add(m_held_until > at ? m_held_until - at : 0, [](void* data) -> gboolean {
+                auto const host = static_cast<Host*>(data);
+                host->m_hold_source = 0;
+                host->release_text();
+                return G_SOURCE_REMOVE;
+        }, this);
+}
+
+void
+Host::release_text()
+{
+        m_held_until = 0;
+        g_clear_handle_id(&m_hold_source, g_source_remove);
+        _vte_accessible_text_update(GTK_ACCESSIBLE_TEXT(m_widget));
+}
+
 void
 Host::set_mode(int mode,
                bool set,
@@ -795,6 +837,10 @@ Host::set_mode(int mode,
         if (!set)
                 return end();
 
+        if (!m_session.enabled()) {
+                m_held_until = now() + 1000;
+                hold_text();
+        }
         m_session.enable(alternate_screen, now());
         if (m_poll_source == 0) {
                 m_poll_source = g_timeout_add(1000, [](void* data) -> gboolean {
@@ -833,6 +879,8 @@ Host::end()
 {
         m_session.end();
         after();
+        if (m_held_until != 0)
+                release_text();
 }
 
 void
@@ -869,6 +917,20 @@ Host::queue_refresh()
                 }
                 return G_SOURCE_REMOVE;
         }, this, nullptr);
+}
+
+/* Presents what is waiting now. */
+void
+Host::flush()
+{
+        if (m_refresh_source == 0)
+                return;
+        g_clear_handle_id(&m_refresh_source, g_source_remove);
+        try {
+                refresh();
+        } catch (...) {
+                vte::log_exception();
+        }
 }
 
 /* Looks again once something that was held back may be said. */
@@ -963,6 +1025,8 @@ Host::refresh()
          * would say everything twice. */
         _vte_accessible_text_set_hidden(GTK_ACCESSIBLE_TEXT(m_widget),
                                         !shown.empty() && !tree->supplement);
+        if (tree && m_held_until != 0)
+                release_text();
 
         /* Take away nodes that went, or whose parent or role changed, while
          * GTK still sees the tree as it was. Only the top of what goes needs

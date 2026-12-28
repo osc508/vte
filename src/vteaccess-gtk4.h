@@ -23,5 +23,6 @@ void _vte_accessible_text_iface_init (GtkAccessibleTextInterface *iface);
 void _vte_accessible_text_init       (GtkAccessibleText          *accessible);
 void _vte_accessible_text_scrolled   (GtkAccessibleText          *accessible, long delta);
 void _vte_accessible_text_set_hidden (GtkAccessibleText          *accessible, gboolean hidden);
+void _vte_accessible_text_update     (GtkAccessibleText          *accessible);
 
 G_END_DECLS

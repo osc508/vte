@@ -44,13 +44,16 @@ public:
         Host& operator=(Host const&) = delete;
 
         /* What happens in the terminal */
-        int mode_value(int mode) const noexcept { return m_session.mode_value(mode); }
+        int report_mode(int mode);
         void set_mode(int mode, bool set, bool alternate_screen);
         void sequence(std::string_view str, size_t length);
         void screen_changed(bool alternate_screen);
         void end();
         void focus_changed();
         void key_pressed() noexcept { m_key_time = now(); }
+        void flush();
+        /* Whether a program that is starting may be about to describe itself */
+        bool holds_text() const noexcept;
 
 private:
         struct Said {
@@ -77,6 +80,8 @@ private:
         void queue_refresh();
         void refresh();
         void refresh_at(uint64_t time);
+        void hold_text();
+        void release_text();
         void drop_nodes();
         void update_focus(std::optional<uint32_t> id);
         void present_name(uint32_t id, std::string const& name);
@@ -88,6 +93,9 @@ private:
         unsigned m_poll_source{0};
         unsigned m_refresh_source{0};
         unsigned m_later_source{0};
+        unsigned m_hold_source{0};
+        /* Until when the text waits for a first tree */
+        uint64_t m_held_until{0};
         /* The node that had the focus and went, until when */
         VteOsc508Node* m_left{nullptr};
         uint64_t m_left_until{0};

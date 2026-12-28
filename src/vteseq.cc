@@ -4697,7 +4697,7 @@ Terminal::DECRQM_DEC(vte::parser::Sequence const& seq)
 
 #if WITH_A11Y && VTE_GTK == 4
         if (m_osc508 && vte::osc508::Session::is_mode(param))
-                value = m_osc508->mode_value(param);
+                value = m_osc508->report_mode(param);
 #endif
 
         _vte_debug_print(vte::debug::category::MODES,
