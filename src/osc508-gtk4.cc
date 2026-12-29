@@ -449,6 +449,29 @@ is_focusable(Node const& node)
                 (!node.actions.empty() || node.is_text_field() || roles.contains(node.role));
 }
 
+/* How much text a name or description made from other nodes can have. Many
+ * nodes can refer to the same long texts. */
+static constexpr auto k_max_related_text = size_t{4096};
+
+/* Adds a part to such a text, as far as it fits. Returns whether all of it did. */
+static bool
+append(std::string& all,
+       std::string_view part)
+{
+        if (part.empty())
+                return true;
+        auto const left = k_max_related_text - std::min(all.size(), k_max_related_text);
+        auto end = std::min(part.size(), left);
+        while (end > 0 && end < part.size() && (uint8_t(part[end]) & 0xc0) == 0x80)
+                --end;
+        if (end > 0) {
+                if (!all.empty())
+                        all += ' ';
+                all += part.substr(0, end);
+        }
+        return end == part.size();
+}
+
 static std::optional<std::string>
 platform_label(Tree const& tree,
                Node const& node)
@@ -461,8 +484,8 @@ platform_label(Tree const& tree,
                 if (!other)
                         continue;
                 auto const& name = other->label ? other->label : other->value;
-                if (name && !name->empty())
-                        names += (names.empty() ? "" : " ") + *name;
+                if (name && !append(names, *name))
+                        break;
         }
         if (!names.empty())
                 return names;
@@ -487,8 +510,8 @@ platform_description(Tree const& tree,
         auto text = std::string{};
         for (auto const id : node.described_by)
                 if (auto const other = tree.get(id))
-                        if (auto const part = describing_text(*other); !part.empty())
-                                text += (text.empty() ? "" : " ") + part;
+                        if (!append(text, describing_text(*other)))
+                                break;
         return text.empty() ? std::nullopt : std::optional{text};
 }
 
@@ -503,13 +526,15 @@ describing_nodes(Tree const& tree,
                  Node const& node)
 {
         auto ids = std::vector<uint32_t>{};
+        auto all = std::string{};
         if (node.description)
                 return ids;
         for (auto const id : node.described_by) {
                 auto const other = tree.get(id);
                 if (!other || describing_text(*other).empty())
                         continue;
-                if (!shown.contains(id) || other->role != "text" || platform_description(tree, *other))
+                if (!shown.contains(id) || other->role != "text" || platform_description(tree, *other) ||
+                    !append(all, describing_text(*other)))
                         return {};
                 ids.push_back(id);
         }
