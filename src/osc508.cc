@@ -719,4 +719,31 @@ Session::announce(std::string_view str,
         }
 }
 
+Edit
+find_edit(std::u32string_view before,
+          std::u32string_view after,
+          size_t caret) noexcept
+{
+        auto const shorter = std::min(before.size(), after.size());
+        auto const same_start = [&](size_t most) {
+                auto n = size_t{0};
+                while (n < most && before[n] == after[n])
+                        ++n;
+                return n;
+        };
+        auto const same_end = [&](size_t most) {
+                auto n = size_t{0};
+                while (n < most && before[before.size() - 1 - n] == after[after.size() - 1 - n])
+                        ++n;
+                return n;
+        };
+        /* Typing and deleting both leave the caret where the change ends, so
+         * what's after it goes first. If the change was somewhere else, more
+         * than that may be the same. */
+        auto const after_caret = same_end(std::min(shorter, after.size() - std::min(caret, after.size())));
+        auto const start = same_start(shorter - after_caret);
+        auto const end = same_end(shorter - start);
+        return {start, before.size() - start - end, after.size() - start - end};
+}
+
 } // namespace vte::osc508

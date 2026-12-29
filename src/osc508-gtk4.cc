@@ -602,6 +602,16 @@ node_set_described_by(VteOsc508Node* self,
         g_list_free(list);
 }
 
+static std::u32string
+to_utf32(char const* str)
+{
+        auto length = glong{0};
+        auto const chars = g_utf8_to_ucs4_fast(str, -1, &length);
+        auto out = std::u32string(chars, chars + length);
+        g_free(chars);
+        return out;
+}
+
 static void
 node_update(VteOsc508Node* self,
             Tree const& tree,
@@ -676,33 +686,39 @@ node_update(VteOsc508Node* self,
         auto const label = label_is_text(node) ? node.label.value_or("") : std::string{};
         auto const text = label + (label.empty() || value.empty() ? "" : " ") + value;
         auto const text_changed = text != (self->text ? self->text : "");
-        auto const old_length = self->length;
         auto const old_caret = self->caret;
         auto const is_text = node.is_text_field();
+        /* The value, which sel counts in, comes last in the text. */
+        auto const length = unsigned(g_utf8_strlen(text.c_str(), -1));
+        auto const value_length = uint32_t(g_utf8_strlen(value.c_str(), -1));
+        auto const value_start = length - value_length;
+        auto const offset = [&](uint32_t v) { return value_start + std::min(v, value_length); };
+        auto const anchor = node.sel ? offset(node.sel->anchor) : length;
+        auto const caret = node.sel ? offset(node.sel->focus) : length;
+        /* Only what changed, because Orca reads out all that it's told was
+         * deleted by Backspace or added by Enter. */
+        auto edit = vte::osc508::Edit{};
         if (text_changed) {
+                if (is_text)
+                        edit = vte::osc508::find_edit(to_utf32(self->text ? self->text : ""), to_utf32(text.c_str()), caret);
                 /* GTK reads the text that goes while it's still there. */
-                if (is_text && old_length > 0)
+                if (edit.removed > 0)
                         gtk_accessible_text_update_contents(GTK_ACCESSIBLE_TEXT(self),
                                                             GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_REMOVE,
-                                                            0, old_length);
+                                                            edit.start, edit.start + edit.removed);
                 g_free(self->text);
                 self->text = g_strdup(text.c_str());
-                self->length = g_utf8_strlen(self->text, -1);
+                self->length = length;
         }
         self->has_caret = is_text || node.sel;
-        /* The value, which sel counts in, comes last in the text. */
-        auto const value_length = uint32_t(g_utf8_strlen(value.c_str(), -1));
-        auto const value_start = self->length - value_length;
-        auto const offset = [&](uint32_t v) { return value_start + std::min(v, value_length); };
-        auto const anchor = node.sel ? offset(node.sel->anchor) : self->length;
-        self->caret = node.sel ? offset(node.sel->focus) : self->length;
-        self->sel_start = std::min(anchor, self->caret);
-        self->sel_end = std::max(anchor, self->caret);
+        self->caret = caret;
+        self->sel_start = std::min(anchor, caret);
+        self->sel_end = std::max(anchor, caret);
         if (is_text) {
-                if (text_changed && self->length > 0)
+                if (edit.inserted > 0)
                         gtk_accessible_text_update_contents(GTK_ACCESSIBLE_TEXT(self),
                                                             GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_INSERT,
-                                                            0, self->length);
+                                                            edit.start, edit.start + edit.inserted);
                 if (self->caret != old_caret)
                         gtk_accessible_text_update_caret_position(GTK_ACCESSIBLE_TEXT(self));
         }

@@ -234,6 +234,49 @@ check_keys()
         return failed;
 }
 
+/* What a screen reader is told about typing and deleting in a text field. */
+static int
+check_edits()
+{
+        auto failed = 0;
+        auto const expect = [&](std::u32string const& before, std::u32string const& after, size_t caret, Edit const& want) {
+                auto const got = find_edit(before, after, caret);
+                if (got.start != want.start || got.removed != want.removed || got.inserted != want.inserted) {
+                        fmt::println("FAILED edit to {} characters, caret {}: {} -{} +{}, not {} -{} +{}", after.size(), caret,
+                                     got.start, got.removed, got.inserted, want.start, want.removed, want.inserted);
+                        ++failed;
+                }
+        };
+        expect(U"", U"F", 1, {0, 0, 1});
+        expect(U"Fix login redirect", U"Fix login rediret", 16, {16, 1, 0});
+        expect(U"The session ended", U"The session ended\n", 18, {17, 0, 1});
+        expect(U"one\ntwo", U"one\ntwo\n", 8, {7, 0, 1});
+        expect(U"cafe\U0001F600!", U"cafe!", 4, {4, 1, 0});
+        expect(U"css", U"login.css", 9, {0, 0, 6});
+        expect(U"Fix it", U"", 0, {0, 6, 0});
+        expect(U"vim", U"helix", 5, {0, 3, 5});
+        expect(U"same", U"same", 2, {2, 0, 0});
+        /* A change that isn't at the caret. */
+        expect(U"abcdef", U"abXdef", 6, {2, 1, 1});
+        expect(U"abcdef", U"abXdef", 0, {2, 1, 1});
+        /* A caret past the end. */
+        expect(U"ab", U"abc", 99, {2, 0, 1});
+
+        /* Every place to type or delete in short texts of only a few letters. */
+        for (auto n = 0; n < 3 * 3 * 3 * 3 * 3; ++n) {
+                auto text = std::u32string{};
+                for (auto i = 0, rest = n; i < 5; ++i, rest /= 3)
+                        text += U"ab\n"[rest % 3];
+                for (auto at = size_t{0}; at < text.size(); ++at) {
+                        auto without = text;
+                        without.erase(at, 1);
+                        expect(text, without, at, {at, 1, 0});
+                        expect(without, text, at + 1, {at, 0, 1});
+                }
+        }
+        return failed;
+}
+
 int
 main(int argc, char* argv[])
 {
@@ -241,7 +284,7 @@ main(int argc, char* argv[])
                 return 2;
         auto updates = std::ifstream{argv[1]}, messages = std::ifstream{argv[2]};
         auto const u = json::parse(updates), m = json::parse(messages);
-        auto const failed = check_updates(u) + check_messages(m) + check_names() + check_keys();
+        auto const failed = check_updates(u) + check_messages(m) + check_names() + check_keys() + check_edits();
         fmt::println("{} updates, {} messages, {} failed", u.size(), m.size(), failed);
         return failed ? 1 : 0;
 }

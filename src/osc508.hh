@@ -102,6 +102,16 @@ struct Applied {
 /* The tree after an update, given the one before it, or nullptr. */
 Applied apply_update(Tree const* old, std::string_view json);
 
+/* The part of a text that changed: from @start, @removed characters went and
+ * @inserted came. */
+struct Edit {
+        size_t start, removed, inserted;
+};
+
+/* @caret is where the caret is afterwards. It says which of several equal
+ * letters was typed or deleted. */
+Edit find_edit(std::u32string_view before, std::u32string_view after, size_t caret) noexcept;
+
 struct Announcement {
         std::string text;
         bool assertive;
