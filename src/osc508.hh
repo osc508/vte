@@ -107,6 +107,21 @@ struct Announcement {
         bool assertive;
 };
 
+/* Tells the program that started a session from text that is only printed,
+ * such as a file or a log. It's sent to the program with the capabilities,
+ * where printed text can't see it, and every sequence has to repeat it
+ * (§6.2). Never log it or show it.
+ */
+struct Key {
+        std::array<uint16_t, 3> parts;
+
+        /* A new one, or nothing if the system has no randomness to give. */
+        static std::optional<Key> random() noexcept;
+
+        /* The parts in decimal, with @separator between them. */
+        std::string str(char separator) const;
+};
+
 /* One terminal's side of the protocol. */
 class Session {
 public:
@@ -126,7 +141,11 @@ public:
                 return mode != k_mode_session ? 4 : m_enabled ? 1 : 2;
         }
 
-        void enable(bool alternate_screen, uint64_t now);
+        /* Every session needs a new key, also if the mode was already set.
+         * Without one there's no session. */
+        void enable(bool alternate_screen,
+                    uint64_t now,
+                    std::optional<Key> key = Key::random());
         void end() noexcept;
         void set_wanted(uint64_t now);
         void screen_changed(bool alternate_screen) noexcept;
@@ -149,6 +168,7 @@ private:
                 std::string kind;
                 std::optional<uint32_t> id, index;
                 bool more{false}, full{false};
+                std::string key{};
         };
         struct Partial {
                 Params params;
@@ -171,6 +191,7 @@ private:
 
         bool m_enabled{false};
         bool m_wanted{false};
+        std::string m_key{}; /* as sequences have to give it */
         bool m_started_on_alternate{false};
         std::optional<int> m_foreground{};
         std::shared_ptr<Tree const> m_tree{};

@@ -132,7 +132,7 @@ check_messages(json const& cases)
                 auto session = Session{};
                 auto now = uint64_t{0};
                 session.set_wanted(now);
-                session.enable(false, now);
+                session.enable(false, now, Key{{12345, 54321, 33333}});
 
                 auto decoder = vte::base::UTF8Decoder{};
                 auto parser = vte::parser::Parser{};
@@ -195,6 +195,45 @@ check_names()
         return failed;
 }
 
+/* Each session has a key of its own, which the program is told with the
+ * capabilities. */
+static int
+check_keys()
+{
+        auto failed = 0;
+        auto const expect = [&](bool ok, char const* what) {
+                if (ok)
+                        return;
+                fmt::println("FAIL keys: {}", what);
+                ++failed;
+        };
+        auto const update = [](std::string const& key) {
+                /* {"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[{"id":1,"role":"group"}]} */
+                return "t=update:f=1" + key + ";eyJmdWxsIjp0cnVlLCJzZXEiOjEsInJvb3QiOjEsImZvY3VzIjoxLCJuYW1lIjoidCIsIm5vZGVzIjpbeyJpZCI6MSwicm9sZSI6Imdyb3VwIn1dfQ";
+        };
+
+        auto session = Session{};
+        session.enable(false, 0, Key{{1, 65535, 3}});
+        expect(session.take_replies() == "\e[?508;1;1;4;1024;10000;4;1;65535;3y", "capabilities");
+        session.sequence(update(""), 200, 0);
+        session.sequence(update(":k=1.65535.4"), 200, 0);
+        expect(!session.tree() && session.take_replies().empty(), "wrong ones");
+        session.sequence(update(":k=1.65535.3"), 200, 0);
+        expect(bool(session.tree()), "the right one");
+
+        /* Also if the mode was already set. */
+        session.enable(false, 0);
+        auto const first = session.take_replies();
+        session.enable(false, 0);
+        expect(first != session.take_replies(), "a new one each time");
+        session.sequence(update(":k=1.65535.3"), 200, 0);
+        expect(!session.tree(), "the last session's");
+
+        session.enable(false, 0, std::nullopt);
+        expect(!session.enabled() && session.take_replies().empty(), "no randomness");
+        return failed;
+}
+
 int
 main(int argc, char* argv[])
 {
@@ -202,7 +241,7 @@ main(int argc, char* argv[])
                 return 2;
         auto updates = std::ifstream{argv[1]}, messages = std::ifstream{argv[2]};
         auto const u = json::parse(updates), m = json::parse(messages);
-        auto const failed = check_updates(u) + check_messages(m) + check_names();
+        auto const failed = check_updates(u) + check_messages(m) + check_names() + check_keys();
         fmt::println("{} updates, {} messages, {} failed", u.size(), m.size(), failed);
         return failed ? 1 : 0;
 }

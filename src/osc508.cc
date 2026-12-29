@@ -26,6 +26,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include <sys/random.h>
+
 #include <nlohmann/json.hpp>
 #include <simdutf.h>
 
@@ -441,15 +443,40 @@ apply_update(Tree const* old,
         }
 }
 
+std::optional<Key>
+Key::random() noexcept
+{
+        while (true) {
+                auto key = Key{};
+                if (getentropy(key.parts.data(), sizeof(key.parts)) != 0)
+                        return std::nullopt;
+                /* An empty parameter counts as 0 (§5), so no part is 0. */
+                if (std::ranges::find(key.parts, 0) == key.parts.end())
+                        return key;
+        }
+}
+
+std::string
+Key::str(char separator) const
+{
+        return std::to_string(parts[0]) + separator +
+                std::to_string(parts[1]) + separator +
+                std::to_string(parts[2]);
+}
+
 void
 Session::enable(bool alternate_screen,
-                uint64_t now)
+                uint64_t now,
+                std::optional<Key> key)
 {
         end();
+        if (!key)
+                return;
         m_enabled = true;
+        m_key = key->str('.');
         m_started_on_alternate = alternate_screen;
-        /* Version 1, the limits in KiB, and 4 for bounds (§5.1). */
-        m_replies += "\e[?508;1;1;4;1024;10000;4y";
+        /* Version 1, the limits in KiB, 4 for bounds, and the key (§5.1). */
+        m_replies += "\e[?508;1;1;4;1024;10000;4;" + key->str(';') + "y";
         if (m_wanted)
                 demand(k_demand_retry, now, false);
 }
@@ -460,6 +487,7 @@ void
 Session::end() noexcept
 {
         m_enabled = false;
+        m_key.clear();
         m_foreground.reset();
         m_tree.reset();
         m_partial.reset();
@@ -538,6 +566,7 @@ Session::parse_params(std::string_view str)
                 case 'n': params.index = digits(value, UINT32_MAX); break;
                 case 'm': params.more = value == "1"; break;
                 case 'f': params.full = value == "1"; break;
+                case 'k': params.key = value; break;
                 default: break;
                 }
         }
@@ -573,7 +602,6 @@ Session::sequence(std::string_view str,
                   size_t length,
                   uint64_t now)
 {
-        /* Stray output, such as a file with a tree in it, can't start one. */
         if (!m_enabled)
                 return;
 
@@ -581,6 +609,12 @@ Session::sequence(std::string_view str,
         auto const payload = semicolon == str.npos ? ""sv : str.substr(semicolon + 1);
         auto const params = parse_params(str.substr(0, semicolon));
         if (!params)
+                return;
+
+        /* Without the key it's text that was only printed, such as a file or
+         * a log with a sequence in it. It's as if it wasn't there, so it
+         * doesn't interrupt a message in chunks either (§6.2). */
+        if (params->key != m_key)
                 return;
 
         /* Anything that doesn't continue an unfinished message discards it,
