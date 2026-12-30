@@ -615,7 +615,8 @@ to_utf32(char const* str)
 static void
 node_update(VteOsc508Node* self,
             Tree const& tree,
-            Node const& node)
+            Node const& node,
+            std::string_view headers)
 {
         auto const accessible = GTK_ACCESSIBLE(self);
 
@@ -632,9 +633,15 @@ node_update(VteOsc508Node* self,
                 return v ? std::optional<int>{std::min(*v, uint32_t(G_MAXINT))} : std::nullopt;
         };
         property(GTK_ACCESSIBLE_PROPERTY_LABEL, platform_label(tree, node));
-        /* Orca doesn't say a description that's the same as the name. */
-        property(GTK_ACCESSIBLE_PROPERTY_DESCRIPTION,
-                 self->describes ? describing_text(node) : platform_description(tree, node));
+        /* Orca doesn't say a description that's the same as the name.
+         *
+         * GTK has no way to tell AT-SPI which headers a table cell has, so
+         * those that are news come before what the program says about it. */
+        auto description = self->describes ? describing_text(node) : platform_description(tree, node);
+        if (!headers.empty() && !self->describes)
+                description = std::string{headers} +
+                        (description && !description->empty() ? ", " + *description : "");
+        property(GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, description);
         property(GTK_ACCESSIBLE_PROPERTY_PLACEHOLDER, node.placeholder);
         property(GTK_ACCESSIBLE_PROPERTY_MULTI_LINE, flag(node.multiline));
         property(GTK_ACCESSIBLE_PROPERTY_MULTI_SELECTABLE, flag(node.multiselectable));
@@ -1123,6 +1130,7 @@ Host::refresh()
         if (shown.empty()) {
                 release_nodes(released);
                 drop_nodes();
+                m_headers.reset();
                 /* The terminal had the focus all along, as far as GTK knows,
                  * but a screen reader is still on a node that has gone. */
                 if (!first && m_terminal->m_has_focus)
@@ -1226,16 +1234,32 @@ Host::refresh()
                 if (active && !focused.is_text_field())
                         focus = *active;
 
+                /* What had the focus is updated once it has lost it, or its
+                 * new name would be said on the way out. */
+                auto const leaving = m_focused && m_focused->id != focus ? m_focused->id : 0;
+                if (m_terminal->m_has_focus)
+                        m_headers.focus(*tree, parents, focus);
+                else
+                        m_headers.leave();
+
                 /* Before anything else is updated: a description that changes
-                 * is read from the nodes it comes from. */
+                 * is read from the nodes it comes from. A cell whose headers
+                 * are said gets those texts in its own description instead,
+                 * which GTK would ignore otherwise. */
                 auto describing = std::set<uint32_t>{};
+                auto leaving_described_by = std::vector<VteOsc508Node*>{};
                 for (auto const id : ordered) {
                         auto nodes = std::vector<VteOsc508Node*>{};
-                        for (auto const other : describing_nodes(*tree, shown, *tree->get(id))) {
-                                describing.insert(other);
-                                nodes.push_back(m_nodes[other]);
+                        if (m_headers.text(id).empty()) {
+                                for (auto const other : describing_nodes(*tree, shown, *tree->get(id))) {
+                                        describing.insert(other);
+                                        nodes.push_back(m_nodes[other]);
+                                }
                         }
-                        node_set_described_by(m_nodes[id], nodes);
+                        if (id == leaving)
+                                leaving_described_by = std::move(nodes);
+                        else
+                                node_set_described_by(m_nodes[id], nodes);
                 }
                 for (auto const& [id, object] : m_nodes) {
                         object->describes = describing.contains(id);
@@ -1245,9 +1269,6 @@ Host::refresh()
                                                                describing_text(*tree->get(id)).c_str(), -1);
                 }
 
-                /* What had the focus is updated once it has lost it, or its
-                 * new name would be said on the way out. */
-                auto const leaving = m_focused && m_focused->id != focus ? m_focused->id : 0;
                 for (auto const id : ordered) {
                         auto const object = m_nodes[id];
                         auto const parent = object->parent;
@@ -1259,7 +1280,7 @@ Host::refresh()
                          * what a screen reader then remembers. Before that it
                          * keeps the name until the node is shown. */
                         if (id != leaving)
-                                node_update(object, *tree, *tree->get(id));
+                                node_update(object, *tree, *tree->get(id), m_headers.text(id));
                         gtk_accessible_set_accessible_parent(GTK_ACCESSIBLE(object),
                                                              parent ? GTK_ACCESSIBLE(parent) : GTK_ACCESSIBLE(m_widget),
                                                              object->next);
@@ -1269,8 +1290,10 @@ Host::refresh()
                                 set_hidden(m_nodes[id], false);
 
                 update_focus(focus);
-                if (leaving != 0)
-                        node_update(m_nodes[leaving], *tree, *tree->get(leaving));
+                if (leaving != 0) {
+                        node_set_described_by(m_nodes[leaving], leaving_described_by);
+                        node_update(m_nodes[leaving], *tree, *tree->get(leaving), {});
+                }
                 present_name(focus, platform_label(*tree, *tree->get(focus != 0 ? focus : tree->root)).value_or(""));
 
                 /* GTK can't tell AT-SPI about the current item of a text

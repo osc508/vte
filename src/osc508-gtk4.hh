@@ -25,6 +25,7 @@
 #include <string_view>
 
 #include "osc508.hh"
+#include "osc508-table.hh"
 
 namespace vte::terminal { class Terminal; }
 
@@ -113,6 +114,7 @@ private:
         std::optional<Said> m_active_said{};
         std::optional<Name> m_name{};
         std::map<uint32_t, LiveText> m_live{};
+        HeaderNews m_headers{};
 
 public:
         static void accessible_iface_init(GtkAccessibleInterface* iface);

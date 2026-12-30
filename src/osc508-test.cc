@@ -28,6 +28,7 @@
 #include <simdutf.h>
 
 #include "osc508.hh"
+#include "osc508-table.hh"
 #include "parser-glue.hh"
 #include "utf8.hh"
 
@@ -277,6 +278,133 @@ check_edits()
         return failed;
 }
 
+/* The headers that are said as the focus moves from cell to cell. */
+static int
+check_headers()
+{
+        auto failed = 0;
+        auto tree = std::shared_ptr<Tree const>{};
+        auto parents = std::map<uint32_t, uint32_t>{};
+        auto news = HeaderNews{};
+        auto const show = [&](std::string const& nodes) {
+                auto const r = apply_update(nullptr, R"({"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[)" + nodes + "]}");
+                if (!r.tree) {
+                        fmt::println("FAIL headers: bad tree {}", nodes.substr(0, 200));
+                        ++failed;
+                        return;
+                }
+                tree = r.tree;
+                parents.clear();
+                for (auto const& [id, node] : tree->nodes)
+                        for (auto const child : node->children)
+                                parents[child] = id;
+        };
+        auto const expect = [&](uint32_t id, std::string_view want, char const* what) {
+                news.focus(*tree, parents, id);
+                if (auto const got = news.text(id); got != want) {
+                        fmt::println("FAIL headers: {}: \"{}\", not \"{}\"", what, got, want);
+                        ++failed;
+                }
+        };
+
+        /* A row of column headers, and two rows that start with a header. */
+        auto const city = std::string{R"({"id":12,"role":"columnheader","label":"City"},)"};
+        auto const rest = std::string{
+                R"({"id":13,"role":"columnheader","value":"Total"},
+                   {"id":20,"role":"row","children":[21,22,23]},
+                   {"id":21,"role":"rowheader","label":"Ada Berg"},{"id":22,"role":"gridcell","label":"Oslo"},{"id":23,"role":"gridcell","label":"9"},
+                   {"id":30,"role":"row","label":"Bo Dahl, Lund","children":[31,32,33]},
+                   {"id":31,"role":"rowheader","label":"Bo Dahl"},{"id":32,"role":"gridcell","label":"Lund"},{"id":33,"role":"gridcell","label":"7"},
+                   {"id":40,"role":"button","label":"Close"})"};
+        auto const top = std::string{
+                R"({"id":1,"role":"group","children":[2,40]},{"id":2,"role":"grid","children":[10,20,30]},
+                   {"id":10,"role":"row","children":[11,12,13]},{"id":11,"role":"columnheader","label":"Name"},)"};
+        show(top + city + rest);
+        expect(22, "City, Ada Berg", "entering the table");
+        expect(22, "City, Ada Berg", "an update that changes nothing");
+        expect(23, "Total", "another column");
+        expect(33, "Bo Dahl", "another row");
+        expect(33, "Bo Dahl", "the same cell again");
+        expect(22, "City, Ada Berg", "another column and row");
+        expect(21, "Name", "a row header isn't its own");
+        expect(22, "City", "from the row header");
+        expect(12, "", "a column header isn't its own");
+        expect(22, "Ada Berg", "from the column header");
+        expect(30, "", "a row with a label");
+        expect(32, "City, Bo Dahl", "from a row to one of its cells");
+        expect(40, "", "leaving the table");
+        if (!news.text(32).empty()) {
+                fmt::println("FAIL headers: the last cell still has some");
+                ++failed;
+        }
+        expect(33, "Total, Bo Dahl", "coming back to the table");
+        expect(32, "City", "back to the column before");
+        news.leave();
+        if (news.text(32) != "City") {
+                fmt::println("FAIL headers: they changed as the terminal lost the focus");
+                ++failed;
+        }
+        expect(32, "City, Bo Dahl", "the terminal gets the focus back");
+        show(top + R"({"id":12,"role":"columnheader","label":"City, sorted"},)" + rest);
+        expect(32, "City, sorted", "a header with a new text");
+
+        /* The first row went, and the focus stays or moves along the row. */
+        show(R"({"id":1,"role":"grid","children":[10,30]},{"id":10,"role":"row","children":[11,12,13]},
+                {"id":11,"role":"columnheader","label":"Name"},{"id":12,"role":"columnheader","label":"City"},{"id":13,"role":"columnheader","label":"Total"},
+                {"id":30,"role":"row","children":[31,32,33]},
+                {"id":31,"role":"rowheader","label":"Bo Dahl"},{"id":32,"role":"gridcell","label":"Lund"},{"id":33,"role":"gridcell","label":"7"})");
+        expect(32, "City, Bo Dahl", "another table");
+        show(R"({"id":1,"role":"grid","children":[10,20,30]},{"id":10,"role":"row","children":[11,12,13]},
+                {"id":11,"role":"columnheader","label":"Name"},{"id":12,"role":"columnheader","label":"City"},{"id":13,"role":"columnheader","label":"Total"},
+                {"id":20,"role":"row","children":[21]},{"id":21,"role":"rowheader","label":"Cy Ek"},
+                {"id":30,"role":"row","children":[31,32,33]},
+                {"id":31,"role":"rowheader","label":"Bo Dahl"},{"id":32,"role":"gridcell","label":"Lund"},{"id":33,"role":"gridcell","label":"7"})");
+        expect(33, "Total", "a row came above while the focus moved along its row");
+
+        /* The nodes stay and the rows go by under them. */
+        auto const window = [&](std::string const& row, std::string const& name) {
+                show(R"({"id":1,"role":"grid","rows":900,"children":[10,20]},{"id":10,"role":"row","children":[11,12]},
+                        {"id":11,"role":"columnheader","label":"Name"},{"id":12,"role":"columnheader","label":"City"},
+                        {"id":20,"role":"row","row":)" + row + R"(,"children":[21,22]},
+                        {"id":21,"role":"rowheader","label":")" + name + R"("},{"id":22,"role":"gridcell","label":"Oslo"})");
+        };
+        news.reset();
+        window("500", "Ada Berg");
+        expect(22, "City, Ada Berg", "far into a long table");
+        window("501", "Bo Dahl");
+        expect(22, "Bo Dahl", "another row in the same nodes");
+
+        /* Places that are given, groups, several headers, and one that's hidden. */
+        news.reset();
+        show(R"({"id":1,"role":"table","children":[2,3]},
+                {"id":2,"role":"rowgroup","children":[10,20]},{"id":3,"role":"rowgroup","children":[30]},
+                {"id":10,"role":"row","children":[11]},{"id":11,"role":"columnheader","col":4,"label":"2026"},
+                {"id":20,"role":"row","children":[21,22]},{"id":21,"role":"columnheader","col":4,"children":[23]},{"id":23,"role":"text","value":"May"},
+                {"id":22,"role":"columnheader","col":4,"label":"Secret","hidden":true},
+                {"id":30,"role":"row","row":70,"children":[31,32,33]},{"id":31,"role":"cell","col":4,"label":"a"},{"id":32,"role":"cell","label":"b"},
+                {"id":33,"role":"cell","children":[40]},{"id":40,"role":"table","children":[41]},{"id":41,"role":"row","children":[42]},{"id":42,"role":"cell","label":"c"})");
+        expect(31, "2026, May", "two header rows");
+        expect(32, "", "a column without a header");
+        expect(42, "", "a table in a cell");
+
+        /* No more than a screen reader should have to say. */
+        news.reset();
+        auto many = std::string{}, ids = std::string{};
+        for (auto i = 100; i < 120; ++i) {
+                ids += (ids.empty() ? "" : ",") + std::to_string(i);
+                many += R"(,{"id":)" + std::to_string(i) + R"(,"role":"columnheader","col":0,"value":")" + std::string(1023, 'x') + R"(ååååååååååååååååååååå"})";
+        }
+        show(R"({"id":1,"role":"grid","children":[2,3]},{"id":2,"role":"row","children":[)" + ids +
+             R"(]},{"id":3,"role":"row","children":[4]},{"id":4,"role":"cell"})" + many);
+        news.focus(*tree, parents, 4);
+        if (auto const text = std::string{news.text(4)}; text.empty() || text.size() > 4096 ||
+            !simdutf::validate_utf8(text.data(), text.size())) {
+                fmt::println("FAIL headers: {} bytes of long ones", text.size());
+                ++failed;
+        }
+        return failed;
+}
+
 int
 main(int argc, char* argv[])
 {
@@ -284,7 +412,7 @@ main(int argc, char* argv[])
                 return 2;
         auto updates = std::ifstream{argv[1]}, messages = std::ifstream{argv[2]};
         auto const u = json::parse(updates), m = json::parse(messages);
-        auto const failed = check_updates(u) + check_messages(m) + check_names() + check_keys() + check_edits();
+        auto const failed = check_updates(u) + check_messages(m) + check_names() + check_keys() + check_edits() + check_headers();
         fmt::println("{} updates, {} messages, {} failed", u.size(), m.size(), failed);
         return failed ? 1 : 0;
 }

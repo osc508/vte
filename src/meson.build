@@ -37,6 +37,7 @@ a11y_gtk4_sources = files(
 osc508_sources = files(
   'osc508.cc',
   'osc508.hh',
+  'osc508-table.hh',
 )
 
 base16_sources = files(
