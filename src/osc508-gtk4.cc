@@ -47,12 +47,13 @@ struct VteOsc508Node {
         GtkAccessibleRole role;
         unsigned kind;
         GtkATContext* at_context;
+        GtkWidget* secret; /* stands in for a node that holds a password */
         /* Not references: the host unlinks nodes before they go. */
         GtkWidget* terminal;
         VteOsc508Node* parent;
         uint32_t parent_id;
         VteOsc508Node* first_child;
-        GtkAccessible* next;
+        VteOsc508Node* next;
         GdkRectangle bounds; /* relative to the parent */
         bool focusable;
         bool focused;
@@ -74,6 +75,9 @@ enum { PROP_ACCESSIBLE_ROLE = 1 };
 static GType vte_osc508_node_get_type(void);
 #define NODE(obj) (reinterpret_cast<VteOsc508Node*>(obj))
 
+static GtkWidget* secret_new(VteOsc508Node* node);
+static bool is_secret(void* object);
+
 static GtkATContext*
 node_get_at_context(GtkAccessible* accessible)
 {
@@ -81,7 +85,8 @@ node_get_at_context(GtkAccessible* accessible)
         if (!self->at_context) {
                 if (!self->terminal)
                         return nullptr;
-                self->at_context = gtk_at_context_create(self->role, accessible,
+                self->at_context = gtk_at_context_create(self->role,
+                                                         self->secret ? GTK_ACCESSIBLE(self->secret) : accessible,
                                                          gtk_widget_get_display(self->terminal));
         }
         return self->at_context ? GTK_AT_CONTEXT(g_object_ref(self->at_context)) : nullptr;
@@ -105,17 +110,24 @@ ref_accessible(void* object)
         return object ? GTK_ACCESSIBLE(g_object_ref(object)) : nullptr;
 }
 
+/* The object that GTK knows a node as. */
+static GtkAccessible*
+ref_node(VteOsc508Node* node)
+{
+        return ref_accessible(node && node->secret ? static_cast<void*>(node->secret) : node);
+}
+
 static GtkAccessible*
 node_get_accessible_parent(GtkAccessible* accessible)
 {
         auto const self = NODE(accessible);
-        return self->parent ? ref_accessible(self->parent) : ref_accessible(self->terminal);
+        return self->parent ? ref_node(self->parent) : ref_accessible(self->terminal);
 }
 
 static GtkAccessible*
 node_get_first_accessible_child(GtkAccessible* accessible)
 {
-        return ref_accessible(NODE(accessible)->first_child);
+        return ref_node(NODE(accessible)->first_child);
 }
 
 static GtkAccessible*
@@ -124,9 +136,13 @@ node_get_next_accessible_sibling(GtkAccessible* accessible)
         auto const self = NODE(accessible);
         /* The root comes ahead of the terminal's own children, which can
          * change at any time. */
-        if (!self->parent && self->terminal)
-                return ref_accessible(gtk_widget_get_first_child(self->terminal));
-        return ref_accessible(self->next);
+        if (!self->parent && self->terminal) {
+                auto child = gtk_widget_get_first_child(self->terminal);
+                while (child && is_secret(child))
+                        child = gtk_widget_get_next_sibling(child);
+                return ref_accessible(child);
+        }
+        return ref_node(self->next);
 }
 
 static gboolean
@@ -277,12 +293,13 @@ G_DEFINE_TYPE_WITH_CODE(VteOsc508Node, vte_osc508_node, G_TYPE_OBJECT,
 /* GTK decides by type whether an object has text or a number. Orca reads the
  * text of one that has it, even if that's empty, rather than its name. So
  * only nodes with either get the interface for it. */
-enum { KIND_TEXT = 1 << 0, KIND_RANGE = 1 << 1 };
+enum { KIND_TEXT = 1 << 0, KIND_RANGE = 1 << 1, KIND_SECRET = 1 << 2 };
 
 static GType
 node_type(unsigned kind)
 {
         static GType types[4]{};
+        kind &= KIND_TEXT | KIND_RANGE;
         auto& type = types[kind];
         if (kind == 0)
                 return vte_osc508_node_get_type();
@@ -316,6 +333,7 @@ vte_osc508_node_dispose(GObject* object)
         /* The context refers back to the node as it goes, so this can't wait
          * for finalize. */
         g_clear_object(&NODE(object)->at_context);
+        g_clear_pointer(&NODE(object)->secret, gtk_widget_unparent);
         G_OBJECT_CLASS(vte_osc508_node_parent_class)->dispose(object);
 }
 
@@ -353,6 +371,153 @@ vte_osc508_node_class_init(VteOsc508NodeClass* klass)
         object_class->get_property = vte_osc508_node_get_property;
         object_class->set_property = vte_osc508_node_set_property;
         g_object_class_override_property(object_class, PROP_ACCESSIBLE_ROLE, "accessible-role");
+}
+
+/* A password field
+ *
+ * Screen readers read out the keys that are typed, unless the field has the
+ * role of a password. GTK has no such role to set. It decides by type, and
+ * since 4.20 takes an editable widget whose text has the input purpose of a
+ * password. So such a node has a widget that GTK is given in its place, and
+ * that passes everything on to the node.
+ *
+ * It's a child of the terminal, because GTK says nothing about a widget that
+ * isn't realized, but it's never mapped, drawn or given a size. */
+
+struct VteOsc508Secret {
+        GtkWidget parent_instance;
+
+        VteOsc508Node* node; /* not a reference: the node unparents it first */
+        GtkEditable* text;
+};
+
+struct VteOsc508SecretClass {
+        GtkWidgetClass parent_class;
+};
+
+static GType vte_osc508_secret_get_type(void);
+#define SECRET(obj) (reinterpret_cast<VteOsc508Secret*>(obj))
+
+static bool
+is_secret(void* object)
+{
+        return G_TYPE_CHECK_INSTANCE_TYPE(object, vte_osc508_secret_get_type());
+}
+
+static void
+secret_accessible_init(GtkAccessibleInterface* iface)
+{
+        /* Not until the node has made one, which it does for itself. */
+        iface->get_at_context = [](GtkAccessible* self) -> GtkATContext* {
+                auto const node = SECRET(self)->node;
+                return node && node->at_context ? GTK_AT_CONTEXT(g_object_ref(node->at_context)) : nullptr;
+        };
+        iface->get_platform_state = [](GtkAccessible* self, GtkAccessiblePlatformState state) -> gboolean {
+                auto const node = SECRET(self)->node;
+                return node && node_get_platform_state(GTK_ACCESSIBLE(node), state);
+        };
+        iface->get_accessible_parent = [](GtkAccessible* self) -> GtkAccessible* {
+                auto const node = SECRET(self)->node;
+                return node ? node_get_accessible_parent(GTK_ACCESSIBLE(node)) : nullptr;
+        };
+        iface->get_first_accessible_child = [](GtkAccessible* self) -> GtkAccessible* {
+                auto const node = SECRET(self)->node;
+                return node ? node_get_first_accessible_child(GTK_ACCESSIBLE(node)) : nullptr;
+        };
+        iface->get_next_accessible_sibling = [](GtkAccessible* self) -> GtkAccessible* {
+                auto const node = SECRET(self)->node;
+                return node ? node_get_next_accessible_sibling(GTK_ACCESSIBLE(node)) : nullptr;
+        };
+        iface->get_bounds = [](GtkAccessible* self, int* x, int* y, int* width, int* height) -> gboolean {
+                auto const node = SECRET(self)->node;
+                return node && node_get_bounds(GTK_ACCESSIBLE(node), x, y, width, height);
+        };
+}
+
+/* There is never any text: the program doesn't send it (§12.3). */
+static void
+secret_accessible_text_init(GtkAccessibleTextInterface* iface)
+{
+        iface->get_contents = [](GtkAccessibleText*, unsigned, unsigned) -> GBytes* {
+                return g_bytes_new_static("", 1);
+        };
+        iface->get_contents_at = [](GtkAccessibleText*, unsigned, GtkAccessibleTextGranularity,
+                                    unsigned* start, unsigned* end) -> GBytes* {
+                *start = *end = 0;
+                return g_bytes_new_static("", 1);
+        };
+        iface->get_caret_position = [](GtkAccessibleText*) -> unsigned { return 0; };
+        iface->get_selection = [](GtkAccessibleText*, gsize* n_ranges, GtkAccessibleTextRange**) -> gboolean {
+                *n_ranges = 0;
+                return false;
+        };
+}
+
+static void
+secret_editable_init(GtkEditableInterface* iface)
+{
+        iface->get_delegate = [](GtkEditable* self) { return SECRET(self)->text; };
+}
+
+G_DEFINE_TYPE_WITH_CODE(VteOsc508Secret, vte_osc508_secret, GTK_TYPE_WIDGET,
+                        G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE, secret_accessible_init)
+                        G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE_TEXT, secret_accessible_text_init)
+                        G_IMPLEMENT_INTERFACE(GTK_TYPE_EDITABLE, secret_editable_init))
+
+static void
+vte_osc508_secret_init(VteOsc508Secret* self)
+{
+        self->text = GTK_EDITABLE(g_object_ref_sink(gtk_text_new()));
+        gtk_text_set_input_purpose(GTK_TEXT(self->text), GTK_INPUT_PURPOSE_PASSWORD);
+        gtk_text_set_visibility(GTK_TEXT(self->text), false);
+        gtk_editable_set_editable(self->text, false);
+        gtk_editable_init_delegate(GTK_EDITABLE(self));
+}
+
+static void
+vte_osc508_secret_dispose(GObject* object)
+{
+        auto const self = SECRET(object);
+        self->node = nullptr;
+        if (self->text)
+                gtk_editable_finish_delegate(GTK_EDITABLE(self));
+        g_clear_object(&self->text);
+        G_OBJECT_CLASS(vte_osc508_secret_parent_class)->dispose(object);
+}
+
+static void
+vte_osc508_secret_class_init(VteOsc508SecretClass* klass)
+{
+        auto const object_class = G_OBJECT_CLASS(klass);
+        object_class->dispose = vte_osc508_secret_dispose;
+        object_class->get_property = [](GObject* object, unsigned id, GValue* value, GParamSpec* pspec) {
+                gtk_editable_delegate_get_property(object, id, value, pspec);
+        };
+        object_class->set_property = [](GObject* object, unsigned id, GValue const* value, GParamSpec* pspec) {
+                gtk_editable_delegate_set_property(object, id, value, pspec);
+        };
+        gtk_editable_install_properties(object_class, 1);
+        gtk_widget_class_set_accessible_role(GTK_WIDGET_CLASS(klass), GTK_ACCESSIBLE_ROLE_TEXT_BOX);
+}
+
+static void
+secret_realize(GtkWidget* secret)
+{
+        auto const terminal = gtk_widget_get_parent(secret);
+        if (terminal && gtk_widget_get_realized(terminal))
+                gtk_widget_realize(secret);
+}
+
+static GtkWidget*
+secret_new(VteOsc508Node* node)
+{
+        auto const secret = GTK_WIDGET(g_object_new(vte_osc508_secret_get_type(), nullptr));
+        SECRET(secret)->node = node;
+        gtk_widget_set_child_visible(secret, false);
+        /* Ahead of the terminal's own children, so that none leads to it. */
+        gtk_widget_insert_after(secret, node->terminal, nullptr);
+        secret_realize(secret);
+        return secret;
 }
 
 /* What GTK is told about a node */
@@ -435,7 +600,8 @@ platform_kind(Node const& node)
 {
         auto const text = label_is_text(node) || node.is_text_field() || node.role == "document" || node.role == "code" ||
                 node.role == "log";
-        return (text ? KIND_TEXT : 0) | (node.num ? KIND_RANGE : 0);
+        auto const secret = node.is_protected && platform_role(node) == GTK_ACCESSIBLE_ROLE_TEXT_BOX;
+        return (text ? KIND_TEXT : 0) | (node.num ? KIND_RANGE : 0) | (secret ? KIND_SECRET : 0);
 }
 
 static bool
@@ -561,6 +727,8 @@ node_new(GtkWidget* terminal,
         self->kind = platform_kind(node);
         self->terminal = terminal;
         self->parent_id = parent_id;
+        if (self->kind & KIND_SECRET)
+                self->secret = secret_new(self);
         /* Until it's linked into the tree. Showing it says it was added. */
         set_hidden(self, true);
         return self;
@@ -619,6 +787,9 @@ node_update(VteOsc508Node* self,
             std::string_view headers)
 {
         auto const accessible = GTK_ACCESSIBLE(self);
+        /* The terminal can have been hidden and shown again. */
+        if (self->secret)
+                secret_realize(self->secret);
 
         auto const property = [&](GtkAccessibleProperty p, auto const& v) {
                 if (!v)
@@ -822,7 +993,7 @@ Host::first_accessible_child(GtkAccessible* accessible)
                 host->m_session.set_wanted(now());
                 host->after();
                 if (host->m_root)
-                        return ref_accessible(host->m_root);
+                        return ref_node(host->m_root);
         }
         return parent_accessible_iface->get_first_accessible_child(accessible);
 }
@@ -1205,7 +1376,7 @@ Host::refresh()
                                 child->parent = object;
                                 child->next = nullptr;
                                 if (last)
-                                        last->next = GTK_ACCESSIBLE(child);
+                                        last->next = child;
                                 else
                                         object->first_child = child;
                                 last = child;
@@ -1283,7 +1454,9 @@ Host::refresh()
                                 node_update(object, *tree, *tree->get(id), m_headers.text(id));
                         gtk_accessible_set_accessible_parent(GTK_ACCESSIBLE(object),
                                                              parent ? GTK_ACCESSIBLE(parent) : GTK_ACCESSIBLE(m_widget),
-                                                             object->next);
+                                                             object->next && object->next->secret ?
+                                                             GTK_ACCESSIBLE(object->next->secret) :
+                                                             reinterpret_cast<GtkAccessible*>(object->next));
                 }
                 for (auto const id : ordered)
                         if (added.contains(id))
