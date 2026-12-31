@@ -260,7 +260,7 @@ check_keys()
 
         auto session = Session{};
         session.enable(false, 0, Key{{1, 65535, 3}});
-        expect(session.take_replies() == "\e[?508;1;1;4;1024;10000;5;1;65535;3y", "capabilities");
+        expect(session.take_replies() == "\e[?508;1;1;4;1024;10000;7;1;65535;3y", "capabilities");
         session.sequence(update(""), 200, 0);
         session.sequence(update(":k=1.65535.4"), 200, 0);
         expect(!session.tree() && session.take_replies().empty(), "wrong ones");
@@ -293,8 +293,11 @@ check_actions()
         };
         auto const update = [] {
                 auto const str = std::string{R"({"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[
-                        {"id":1,"role":"group","children":[65541]},
-                        {"id":65541,"role":"button","label":"Save","actions":["click","show_context_menu","set_value","fly"]}]})"};
+                        {"id":1,"role":"group","children":[65541,3,4]},
+                        {"id":3,"role":"textbox","value":"a","actions":["set_value","set_selection"]},
+                        {"id":4,"role":"textbox","multiline":true,"actions":["set_value"]},
+                        {"id":65541,"role":"button","label":"Save","actions":["click","show_context_menu","set_value","fly"],
+                         "custom_actions":[{"id":3,"label":"Stage"}]}]})"};
                 auto encoded = std::string(simdutf::base64_length_from_binary(str.size()), '\0');
                 simdutf::binary_to_base64(str.data(), str.size(), encoded.data());
                 return "t=update:f=1:k=1.2.3;" + encoded;
@@ -303,23 +306,42 @@ check_actions()
 
         auto session = Session{};
         session.set_actions(true);
-        expect(!session.actions() && session.mode_value(2509) == 2, "set before the session");
+        expect(!session.accepts().numeric && session.mode_value(2509) == 2, "set before the session");
         session.enable(false, 0, key);
         session.sequence(update, update.size(), 0);
         session.take_replies();
         expect(!session.act(65541, "click") && session.take_replies().empty(), "a program that didn't ask");
         session.set_actions(true);
-        expect(session.mode_value(2509) == 1 && session.mode_value(2510) == 4, "modes");
+        expect(session.mode_value(2509) == 1 && session.mode_value(2510) == 2, "modes");
         expect(session.act(65541, "click") && session.take_replies() == "\e[?508;4;1;5;1y", "click");
         expect(session.act(65541, "show_context_menu") && session.take_replies() == "\e[?508;4;1;5;10y", "a menu");
         expect(!session.act(65541, "focus"), "one that isn't listed");
         expect(!session.act(65541, "set_value") && !session.act(65541, "fly"), "ones without a number");
+        expect(session.act_custom(65541, 3) && session.take_replies() == "\e[?508;4;1;5;12;3y", "a custom action");
+        expect(!session.act_custom(65541, 4) && !session.act_custom(3, 3), "a custom action that isn't there");
+        expect(!session.set_value(3, "x") && !session.set_selection(3, {0, 1}) && session.take_replies().empty(),
+               "text for a program that didn't ask");
+        session.set_text_actions(true);
+        expect(session.mode_value(2510) == 1, "mode for text");
+        auto const text = [&](char const* what, uint32_t node, std::string_view json) {
+                auto encoded = std::string(simdutf::base64_length_from_binary(json.size()), '\0');
+                simdutf::binary_to_base64(json.data(), json.size(), encoded.data());
+                return session.take_replies() ==
+                        fmt::format("\e]508;t=action:node={}:do={};{}\e\\", node, what, encoded);
+        };
+        expect(session.set_value(3, "caf\u00e9\n\t\"\e[A\x7f\u0085") && text("set_value", 3, "{\"value\":\"caf\u00e9\\\"[A\"}"), "a value");
+        expect(session.set_value(4, "a\n\tb\e") && text("set_value", 4, R"({"value":"a\n\tb"})"), "a value with lines");
+        expect(session.set_value(65541, 42) && text("set_value", 65541, R"({"num":42})"), "a whole number");
+        expect(session.set_value(65541, 0.5) && text("set_value", 65541, R"({"num":0.5})"), "a number");
+        expect(!session.set_value(65541, std::nan("")) && !session.set_value(3, "\xff"), "values that aren't any");
+        expect(session.set_selection(3, {1, 0}) && text("set_selection", 3, R"({"anchor":1,"focus":0})"), "a selection");
+        expect(!session.set_selection(4, {0, 0}), "a selection that isn't listed");
         expect(!session.act(1, "click") && !session.act(7, "click"), "other nodes");
         session.enable(false, 0, key);
-        expect(!session.actions(), "a new session");
+        expect(!session.accepts().numeric, "a new session");
         session.set_actions(true);
         session.end();
-        expect(!session.actions() && !session.act(65541, "click") && session.take_replies().empty(), "after the end");
+        expect(!session.accepts().numeric && !session.act(65541, "click") && session.take_replies().empty(), "after the end");
         return failed;
 }
 

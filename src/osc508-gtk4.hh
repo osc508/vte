@@ -19,6 +19,7 @@
 
 #include <gtk/gtk.h>
 
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -48,7 +49,9 @@ public:
         int report_mode(int mode);
         void set_mode(int mode, bool set, bool alternate_screen);
         void sequence(std::string_view str, size_t length);
-        void act(uint32_t id, std::string_view action);
+        /* @ask passes an action on to the session it's given. Returns whether
+         * it was. */
+        bool act(std::function<bool(Session&)> const& ask);
         void screen_changed(bool alternate_screen);
         void end();
         void focus_changed();

@@ -48,6 +48,8 @@ static constexpr auto k_max_value = size_t{16 * 1024};
 static constexpr auto k_max_custom_actions = size_t{16};
 static constexpr auto k_max_related = size_t{16};
 
+static constexpr auto k_custom_action_code = 12; /* §9.1 */
+
 static constexpr auto k_chunk_gap = uint64_t{1000};
 static constexpr auto k_demand_retry = uint64_t{2000};
 static constexpr auto k_demand_retry_max = uint64_t{60000};
@@ -64,6 +66,12 @@ Node::is_text_field() const noexcept
 {
         return role == "textbox" || role == "searchbox" ||
                 (role == "combobox" && (value || sel) && !readonly);
+}
+
+bool
+Node::has_lines() const noexcept
+{
+        return multiline || role == "document" || role == "code" || role == "log";
 }
 
 Live
@@ -347,9 +355,7 @@ parse_node(json const& v)
         if (node->is_protected)
                 node->sel.reset();
         else if (auto const& value = field(v, "value"); value.is_string())
-                node->value = clean(value.get<std::string>(), k_max_value,
-                                    node->multiline || node->role == "document" ||
-                                    node->role == "code" || node->role == "log");
+                node->value = clean(value.get<std::string>(), k_max_value, node->has_lines());
         return node;
 }
 
@@ -500,9 +506,9 @@ Session::enable(bool alternate_screen,
         m_enabled = true;
         m_key = key->str('.');
         m_started_on_alternate = alternate_screen;
-        /* Version 1, the limits in KiB, 1 for numeric actions and 4 for bounds,
-         * and the key (§5.1). */
-        m_replies += "\e[?508;1;1;4;1024;10000;5;" + key->str(';') + "y";
+        /* Version 1, the limits in KiB, 1 for numeric actions, 2 for those that
+         * carry text and 4 for bounds, and the key (§5.1). */
+        m_replies += "\e[?508;1;1;4;1024;10000;7;" + key->str(';') + "y";
         if (m_wanted)
                 demand(k_demand_retry, now, false);
 }
@@ -513,7 +519,7 @@ void
 Session::end() noexcept
 {
         m_enabled = false;
-        m_actions = false;
+        m_accepts = {};
         m_key.clear();
         m_foreground.reset();
         m_tree.reset();
@@ -535,16 +541,95 @@ action_code(std::string_view action) noexcept
         return it == actions.end() ? 0 : int(it - actions.begin()) + 1;
 }
 
+/* The node, if the program wants the action and the node lists it. */
+Node const*
+Session::accepting(uint32_t id,
+                   std::string_view action,
+                   bool wanted) const noexcept
+{
+        auto const node = wanted && m_tree ? m_tree->get(id) : nullptr;
+        return node && std::ranges::find(node->actions, action) != node->actions.end() ? node : nullptr;
+}
+
+/* Some parsers clamp parameters to 16 bits, so ids are sent as two. */
+static std::string
+numeric_action(uint32_t id,
+               int code)
+{
+        return "\e[?508;4;" + std::to_string(id >> 16) + ";" + std::to_string(id & 0xffff) + ";" + std::to_string(code);
+}
+
 bool
 Session::act(uint32_t id,
              std::string_view action)
 {
         auto const code = action_code(action);
-        auto const node = m_actions && m_tree ? m_tree->get(id) : nullptr;
-        if (!node || code == 0 || std::ranges::find(node->actions, action) == node->actions.end())
+        if (code == 0 || !accepting(id, action, m_accepts.numeric))
                 return false;
-        m_replies += "\e[?508;4;" + std::to_string(id >> 16) + ";" + std::to_string(id & 0xffff) +
-                ";" + std::to_string(code) + "y";
+        m_replies += numeric_action(id, code) + "y";
+        return true;
+}
+
+bool
+Session::act_custom(uint32_t id,
+                    uint16_t custom_id)
+{
+        auto const node = m_accepts.numeric && m_tree ? m_tree->get(id) : nullptr;
+        if (!node || std::ranges::none_of(node->custom_actions, [&](auto const& a) { return a.first == custom_id; }))
+                return false;
+        m_replies += numeric_action(id, k_custom_action_code) + ";" + std::to_string(custom_id) + "y";
+        return true;
+}
+
+void
+Session::act_text(uint32_t id,
+                  std::string_view action,
+                  std::string_view json)
+{
+        auto encoded = std::string(simdutf::base64_length_from_binary(json.size()), '\0');
+        simdutf::binary_to_base64(json.data(), json.size(), encoded.data());
+        m_replies += "\e]508;t=action:node=" + std::to_string(id) + ":do=" + std::string{action} + ";" + encoded + "\e\\";
+}
+
+bool
+Session::set_value(uint32_t id,
+                   std::string_view value)
+{
+        auto const node = accepting(id, "set_value", m_accepts.text);
+        if (!node || !simdutf::validate_utf8(value.data(), value.size()))
+                return false;
+        auto const lines = node->has_lines();
+        auto text = std::string{};
+        for (auto i = size_t{0}; i < value.size(); ++i) {
+                auto const c = uint8_t(value[i]);
+                if (c == 0xc2 && uint8_t(value[i + 1]) < 0xa0)
+                        ++i;
+                else if ((c >= 0x20 && c != 0x7f) || (lines && (c == '\n' || c == '\t')))
+                        text += value[i];
+        }
+        act_text(id, "set_value", json{{"value", text}}.dump());
+        return true;
+}
+
+bool
+Session::set_value(uint32_t id,
+                   double value)
+{
+        if (!std::isfinite(value) || !accepting(id, "set_value", m_accepts.text))
+                return false;
+        /* A whole number is one in JSON too. */
+        auto const whole = std::trunc(value) == value && std::abs(value) < double(int64_t{1} << 53);
+        act_text(id, "set_value", json{{"num", whole ? json(int64_t(value)) : json(value)}}.dump());
+        return true;
+}
+
+bool
+Session::set_selection(uint32_t id,
+                       Selection selection)
+{
+        if (!accepting(id, "set_selection", m_accepts.text))
+                return false;
+        act_text(id, "set_selection", json{{"anchor", selection.anchor}, {"focus", selection.focus}}.dump());
         return true;
 }
 

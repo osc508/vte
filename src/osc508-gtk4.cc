@@ -34,6 +34,7 @@
 #include "vteaccess-gtk4.h"
 #include "osc508-gtk4.hh"
 
+using vte::osc508::Accepts;
 using vte::osc508::Live;
 using vte::osc508::Node;
 using vte::osc508::Tree;
@@ -64,8 +65,15 @@ struct VteOsc508Node {
         char* text;
         unsigned length;
         unsigned caret;
+        unsigned value_start; /* what comes before is the label */
         unsigned sel_start, sel_end;
         bool has_caret;
+        bool takes_text; /* from AT-SPI, for a stand-in that is editable */
+        /* What the text becomes once the program does what it's asked */
+        char* wanted_text;
+        unsigned wanted_source;
+        GPtrArray* customs; /* the prefixes of its custom actions */
+        size_t customs_hash;
 };
 
 struct VteOsc508NodeClass {
@@ -81,6 +89,17 @@ static VteOsc508Node* node_of(void* object);
 static GtkWidget* secret_new(VteOsc508Node* node);
 static GtkWidget* actor_new(VteOsc508Node* node);
 static bool is_stand_in(void* object);
+
+/* Asks the program to do something to the node. */
+template<typename F>
+static bool
+ask_program(VteOsc508Node* node,
+            F const& ask)
+{
+        auto const host = node->terminal ?
+                static_cast<vte::osc508::Host*>(g_object_get_data(G_OBJECT(node->terminal), k_host_key)) : nullptr;
+        return host && host->act([&](vte::osc508::Session& session) { return ask(session, node->id); });
+}
 
 static GtkATContext*
 node_get_at_context(GtkAccessible* accessible)
@@ -269,9 +288,46 @@ node_get_selection(GtkAccessibleText* accessible,
         return true;
 }
 
+#if GTK_CHECK_VERSION(4, 22, 0)
+
+/* These count from the start of the text, and the program from that of the
+ * value. */
+static gboolean
+node_select(VteOsc508Node* self,
+            size_t anchor,
+            size_t focus)
+{
+        if (std::min(anchor, focus) < self->value_start || std::max(anchor, focus) > self->length)
+                return false;
+        return ask_program(self, [&](auto& session, uint32_t id) {
+                return session.set_selection(id, {uint32_t(anchor - self->value_start), uint32_t(focus - self->value_start)});
+        });
+}
+
+static gboolean
+node_set_caret_position(GtkAccessibleText* accessible,
+                        unsigned offset)
+{
+        return node_select(NODE(accessible), offset, offset);
+}
+
+static gboolean
+node_set_selection(GtkAccessibleText* accessible,
+                   gsize i,
+                   GtkAccessibleTextRange* range)
+{
+        return i == 0 && node_select(NODE(accessible), range->start, range->start + range->length);
+}
+
+#endif /* GTK 4.22 */
+
 static void
 node_accessible_text_init(GtkAccessibleTextInterface* iface)
 {
+#if GTK_CHECK_VERSION(4, 22, 0)
+        iface->set_caret_position = node_set_caret_position;
+        iface->set_selection = node_set_selection;
+#endif
         iface->get_contents = node_get_contents;
         iface->get_contents_at = node_get_contents_at;
         iface->get_caret_position = node_get_caret_position;
@@ -279,10 +335,10 @@ node_accessible_text_init(GtkAccessibleTextInterface* iface)
 }
 
 static gboolean
-node_set_current_value(GtkAccessibleRange*,
-                       double)
+node_set_current_value(GtkAccessibleRange* accessible,
+                       double value)
 {
-        return false;
+        return ask_program(NODE(accessible), [&](auto& session, uint32_t id) { return session.set_value(id, value); });
 }
 
 static void
@@ -297,7 +353,7 @@ G_DEFINE_TYPE_WITH_CODE(VteOsc508Node, vte_osc508_node, G_TYPE_OBJECT,
 /* GTK decides by type whether an object has text or a number. Orca reads the
  * text of one that has it, even if that's empty, rather than its name. So
  * only nodes with either get the interface for it. */
-enum { KIND_TEXT = 1 << 0, KIND_RANGE = 1 << 1, KIND_SECRET = 1 << 2, KIND_ACTOR = 1 << 3 };
+enum { KIND_TEXT = 1 << 0, KIND_RANGE = 1 << 1, KIND_SECRET = 1 << 2, KIND_ACTOR = 1 << 3, KIND_EDITABLE = 1 << 4 };
 
 static void
 add_kind_interfaces(GType type,
@@ -345,13 +401,17 @@ vte_osc508_node_dispose(GObject* object)
          * for finalize. */
         g_clear_object(&NODE(object)->at_context);
         g_clear_pointer(&NODE(object)->widget, gtk_widget_unparent);
+        g_clear_handle_id(&NODE(object)->wanted_source, g_source_remove);
         G_OBJECT_CLASS(vte_osc508_node_parent_class)->dispose(object);
 }
 
 static void
 vte_osc508_node_finalize(GObject* object)
 {
-        g_free(NODE(object)->text);
+        auto const self = NODE(object);
+        g_free(self->text);
+        g_free(self->wanted_text);
+        g_clear_pointer(&self->customs, g_ptr_array_unref);
         G_OBJECT_CLASS(vte_osc508_node_parent_class)->finalize(object);
 }
 
@@ -412,7 +472,7 @@ static constexpr Action k_actions[] = {
 static bool
 has_actions(Node const& node)
 {
-        return std::ranges::any_of(node.actions, [](auto const& action) {
+        return !node.custom_actions.empty() || std::ranges::any_of(node.actions, [](auto const& action) {
                 return vte::osc508::action_code(action) != 0;
         });
 }
@@ -423,13 +483,94 @@ install_actions(GtkWidgetClass* klass)
         for (auto const& action : k_actions)
                 gtk_widget_class_install_action(klass, action.name, nullptr,
                                                 [](GtkWidget* widget, char const* name, GVariant*) {
-                        auto const node = NODE(widget);
-                        auto const host = node->terminal ?
-                                static_cast<vte::osc508::Host*>(g_object_get_data(G_OBJECT(node->terminal), k_host_key)) : nullptr;
                         for (auto const& a : k_actions)
-                                if (host && g_str_equal(a.name, name))
-                                        host->act(node->id, a.osc508_name);
+                                if (g_str_equal(a.name, name))
+                                        ask_program(NODE(widget), [&](auto& session, uint32_t id) {
+                                                return session.act(id, a.osc508_name);
+                                        });
                 });
+}
+
+/* The name of a custom action. GTK gives AT-SPI nothing but the name of an
+ * action, so the label has to be in it, and it has to have a dot after the
+ * name of a group. Up to 4.22 a name can be any text, and then a label without
+ * a dot gets one at the end, where speech takes it for a full stop. Later
+ * ones only take letters, digits and a few signs of ASCII. */
+static std::string
+custom_action_name(std::string const& label,
+                   uint16_t id)
+{
+        if (gtk_get_major_version() == 4 && gtk_get_minor_version() <= 22 && !label.empty())
+                return label.find('.') == label.npos ? label + "." : label;
+        auto const ascii = g_str_to_ascii(label.c_str(), "C");
+        auto name = std::string{};
+        auto unknown = label.empty();
+        for (auto p = ascii; *p; ++p) {
+                if (g_ascii_isalnum(*p) || *p == '_' || *p == '.')
+                        name += *p;
+                else if (!name.empty() && name.back() != '-')
+                        name += '-';
+                unknown |= *p == '?';
+        }
+        g_free(ascii);
+        while (name.ends_with('-'))
+                name.pop_back();
+        /* What's left of a label in another script can mislead. */
+        if (unknown && label.find('?') == label.npos)
+                name.clear();
+        return "custom." + (name.empty() ? std::to_string(id) : name);
+}
+
+/* Offers the node's own actions. Those with the same label get a number, as a
+ * screen reader can only tell them apart by name. */
+static void
+offer_custom_actions(VteOsc508Node* self,
+                     Node const& node,
+                     bool wanted)
+{
+        auto key = std::string{};
+        if (wanted)
+                for (auto const& [id, label] : node.custom_actions)
+                        key += std::to_string(id) + ' ' + label + '\n';
+        auto const hash = key.empty() ? 0 : std::hash<std::string>{}(key);
+        if (hash == self->customs_hash)
+                return;
+        self->customs_hash = hash;
+        if (self->customs)
+                for (auto i = 0u; i < self->customs->len; ++i)
+                        gtk_widget_insert_action_group(self->widget, static_cast<char const*>(self->customs->pdata[i]), nullptr);
+        g_clear_pointer(&self->customs, g_ptr_array_unref);
+        if (key.empty())
+                return;
+
+        auto names = std::set<std::string>{};
+        auto groups = std::map<std::string, GSimpleActionGroup*>{};
+        for (auto const& [id, label] : node.custom_actions) {
+                auto name = custom_action_name(label, id);
+                for (auto n = 2; !names.insert(name).second; ++n)
+                        name = custom_action_name(label.empty() ? label : label + " " + std::to_string(n), id);
+                auto const dot = name.find('.');
+                auto& group = groups[name.substr(0, dot)];
+                if (!group)
+                        group = g_simple_action_group_new();
+                auto const action = g_simple_action_new(name.c_str() + dot + 1, nullptr);
+                g_object_set_data(G_OBJECT(action), "vte-osc508-id", GUINT_TO_POINTER(id));
+                g_signal_connect_object(action, "activate",
+                                        G_CALLBACK(+[](GSimpleAction* a, GVariant*, GtkWidget* widget) {
+                        auto const custom_id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(a), "vte-osc508-id"));
+                        ask_program(NODE(widget), [&](auto& session, uint32_t node_id) {
+                                return session.act_custom(node_id, uint16_t(custom_id));
+                        });
+                }), self->widget, GConnectFlags(0));
+                g_action_map_add_action(G_ACTION_MAP(group), G_ACTION(action));
+                g_object_unref(action);
+        }
+        self->customs = g_ptr_array_new_with_free_func(g_free);
+        for (auto const& [prefix, group] : groups) {
+                gtk_widget_insert_action_group(self->widget, prefix.c_str(), G_ACTION_GROUP(group));
+                g_ptr_array_add(self->customs, g_strdup(prefix.c_str()));
+                g_object_unref(group);
+        }
 }
 
 /* Offers the actions that the node lists. */
@@ -506,6 +647,116 @@ node_of(void* object)
         return node ? node : &nothing;
 }
 
+/* Setting a value
+ *
+ * GTK only lets AT-SPI change the text of an editable widget. It takes away
+ * the old text before it gives the new one, and the program shouldn't see a
+ * field that's empty in between, so it's asked once GTK is done. */
+
+static char const*
+wanted_text(VteOsc508Node* self)
+{
+        return self->wanted_text ? self->wanted_text : self->text ? self->text : "";
+}
+
+static void
+want_text(VteOsc508Node* self,
+          char* text)
+{
+        g_free(self->wanted_text);
+        self->wanted_text = text;
+        if (self->wanted_source != 0 || !self->terminal)
+                return;
+        self->wanted_source = g_idle_add_full(G_PRIORITY_HIGH_IDLE, [](void* data) -> gboolean {
+                auto const node = static_cast<VteOsc508Node*>(data);
+                node->wanted_source = 0;
+                ask_program(node, [&](auto& session, uint32_t id) {
+                        return session.set_value(id, std::string_view{node->wanted_text});
+                });
+                return G_SOURCE_REMOVE;
+        }, self, nullptr);
+}
+
+static void
+stand_in_insert_text(GtkEditable* editable,
+                     char const* text,
+                     int length,
+                     int* position)
+{
+        auto const self = NODE(editable);
+        /* A password isn't known, so it can only be replaced as a whole. */
+        if (!gtk_editable_get_editable(editable) || (self->kind & KIND_SECRET && !self->wanted_text))
+                return;
+        auto const old = wanted_text(self);
+        auto const at = std::clamp(glong(*position), glong(0), g_utf8_strlen(old, -1));
+        auto const byte = int(g_utf8_offset_to_pointer(old, at) - old);
+        want_text(self, g_strdup_printf("%.*s%.*s%s", byte, old, length, text, old + byte));
+        *position = int(at + g_utf8_strlen(text, length));
+}
+
+static void
+stand_in_delete_text(GtkEditable* editable,
+                     int start,
+                     int end)
+{
+        auto const self = NODE(editable);
+        if (!gtk_editable_get_editable(editable) || (self->kind & KIND_SECRET && (start != 0 || end != -1)))
+                return;
+        auto const old = wanted_text(self);
+        auto const length = g_utf8_strlen(old, -1);
+        auto const last = end < 0 ? length : std::min(glong(end), length);
+        auto const first = std::min(glong(start), last);
+        want_text(self, g_strdup_printf("%.*s%s", int(g_utf8_offset_to_pointer(old, first) - old), old,
+                                        g_utf8_offset_to_pointer(old, last)));
+}
+
+static void
+actor_editable_init(GtkEditableInterface* iface)
+{
+        iface->do_insert_text = stand_in_insert_text;
+        iface->do_delete_text = stand_in_delete_text;
+        iface->get_delegate = [](GtkEditable*) -> GtkEditable* { return nullptr; };
+        iface->get_text = [](GtkEditable* self) { return wanted_text(NODE(self)); };
+        iface->get_selection_bounds = [](GtkEditable* self, int* start, int* end) -> gboolean {
+                auto const node = NODE(self);
+                if (start)
+                        *start = int(node->sel_start);
+                if (end)
+                        *end = int(node->sel_end);
+                return node->sel_start != node->sel_end;
+        };
+        iface->set_selection_bounds = [](GtkEditable*, int, int) {}; /* GTK uses the accessible text */
+}
+
+static void
+actor_editable_get_property(GObject* object,
+                            unsigned id,
+                            GValue* value,
+                            GParamSpec*)
+{
+        auto const node = NODE(object);
+        switch (id - 1) {
+        case GTK_EDITABLE_PROP_TEXT: return g_value_set_string(value, wanted_text(node));
+        case GTK_EDITABLE_PROP_CURSOR_POSITION: return g_value_set_int(value, int(node->caret));
+        case GTK_EDITABLE_PROP_SELECTION_BOUND:
+                return g_value_set_int(value, int(node->caret == node->sel_start ? node->sel_end : node->sel_start));
+        case GTK_EDITABLE_PROP_EDITABLE: return g_value_set_boolean(value, node->takes_text);
+        case GTK_EDITABLE_PROP_WIDTH_CHARS:
+        case GTK_EDITABLE_PROP_MAX_WIDTH_CHARS: return g_value_set_int(value, -1);
+        default: return; /* the default */
+        }
+}
+
+static void
+actor_editable_class_init(void* klass,
+                          void*)
+{
+        auto const object_class = G_OBJECT_CLASS(klass);
+        object_class->get_property = actor_editable_get_property;
+        object_class->set_property = [](GObject*, unsigned, GValue const*, GParamSpec*) {};
+        gtk_editable_install_properties(object_class, 1);
+}
+
 static void
 actor_accessible_init(GtkAccessibleInterface* iface)
 {
@@ -542,17 +793,25 @@ vte_osc508_actor_class_init(VteOsc508ActorClass* klass)
 static GType
 actor_type(unsigned kind)
 {
-        static GType types[4]{};
+        static GType types[8]{};
+        auto const editable = (kind & KIND_EDITABLE) != 0;
         kind &= KIND_TEXT | KIND_RANGE;
-        auto& type = types[kind];
-        if (kind == 0)
+        auto& type = types[kind | (editable ? 4 : 0)];
+        if (kind == 0 && !editable)
                 return vte_osc508_actor_get_type();
         if (type == 0) {
-                static char const* const names[] = {nullptr, "VteOsc508TextActor", "VteOsc508RangeActor", "VteOsc508TextRangeActor"};
-                type = g_type_register_static_simple(vte_osc508_actor_get_type(), names[kind],
-                                                     sizeof(VteOsc508ActorClass), nullptr,
+                auto const name = std::string{"VteOsc508"} + (editable ? "Editable" : "") +
+                        (kind & KIND_TEXT ? "Text" : "") + (kind & KIND_RANGE ? "Range" : "") + "Actor";
+                type = g_type_register_static_simple(vte_osc508_actor_get_type(), name.c_str(),
+                                                     sizeof(VteOsc508ActorClass),
+                                                     editable ? actor_editable_class_init : nullptr,
                                                      sizeof(VteOsc508Actor), nullptr, GTypeFlags(0));
                 add_kind_interfaces(type, kind);
+                if (editable) {
+                        static auto const info = GInterfaceInfo{
+                                GInterfaceInitFunc(reinterpret_cast<void (*)(void)>(actor_editable_init)), nullptr, nullptr};
+                        g_type_add_interface_static(type, GTK_TYPE_EDITABLE, &info);
+                }
         }
         return type;
 }
@@ -610,6 +869,8 @@ static void
 secret_editable_init(GtkEditableInterface* iface)
 {
         iface->get_delegate = [](GtkEditable* self) { return SECRET(self)->text; };
+        iface->do_insert_text = stand_in_insert_text;
+        iface->do_delete_text = stand_in_delete_text;
 }
 
 G_DEFINE_TYPE_WITH_CODE(VteOsc508Secret, vte_osc508_secret, GTK_TYPE_WIDGET,
@@ -756,15 +1017,26 @@ platform_role(Node const& node)
         return it == map.end() ? GTK_ACCESSIBLE_ROLE_GROUP : it->second;
 }
 
+/* Whether a consumer can set the text of a node. */
+static bool
+sets_text(Node const& node,
+          Accepts accepts)
+{
+        return accepts.text && node.is_text_field() &&
+                std::ranges::find(node.actions, "set_value") != node.actions.end();
+}
+
 static unsigned
 platform_kind(Node const& node,
-              bool actions)
+              Accepts accepts)
 {
         auto const text = label_is_text(node) || node.is_text_field() || node.role == "document" || node.role == "code" ||
                 node.role == "log";
         auto const secret = node.is_protected && platform_role(node) == GTK_ACCESSIBLE_ROLE_TEXT_BOX;
+        auto const editable = !secret && sets_text(node, accepts);
         return (text ? KIND_TEXT : 0) | (node.num ? KIND_RANGE : 0) | (secret ? KIND_SECRET : 0) |
-                (!secret && actions && has_actions(node) ? KIND_ACTOR : 0);
+                (editable ? KIND_EDITABLE : 0) |
+                (!secret && (editable || (accepts.numeric && has_actions(node))) ? KIND_ACTOR : 0);
 }
 
 static bool
@@ -892,10 +1164,10 @@ set_hidden(VteOsc508Node* self,
 static VteOsc508Node*
 node_new(GtkWidget* terminal,
          Node const& node,
-         bool actions,
+         Accepts accepts,
          uint32_t parent_id)
 {
-        auto const kind = platform_kind(node, actions);
+        auto const kind = platform_kind(node, accepts);
         auto const self = NODE(g_object_new(node_type(kind), nullptr));
         self->id = node.id;
         self->role = platform_role(node);
@@ -961,15 +1233,22 @@ static void
 node_update(VteOsc508Node* self,
             Tree const& tree,
             Node const& node,
-            bool actions,
+            Accepts accepts,
             std::string_view headers)
 {
         auto const accessible = GTK_ACCESSIBLE(self);
         /* The terminal can have been hidden and shown again. */
         if (self->widget) {
                 stand_in_realize(self->widget);
-                enable_actions(self->widget, node, actions);
+                enable_actions(self->widget, node, accepts.numeric);
+                offer_custom_actions(self, node, accepts.numeric);
         }
+        self->takes_text = sets_text(node, accepts);
+        if (self->kind & KIND_SECRET)
+                gtk_editable_set_editable(SECRET(self->widget)->text, self->takes_text);
+        /* This is the answer to what the program was asked. */
+        if (self->wanted_source == 0)
+                g_clear_pointer(&self->wanted_text, g_free);
 
         auto const property = [&](GtkAccessibleProperty p, auto const& v) {
                 if (!v)
@@ -1070,6 +1349,7 @@ node_update(VteOsc508Node* self,
         }
         self->has_caret = is_text || node.sel;
         self->caret = caret;
+        self->value_start = value_start;
         self->sel_start = std::min(anchor, caret);
         self->sel_end = std::max(anchor, caret);
         if (is_text) {
@@ -1237,8 +1517,14 @@ Host::set_mode(int mode,
                         queue_refresh();
                 return;
         }
+        if (mode == Session::k_mode_text_actions) {
+                m_session.set_text_actions(set);
+                if (m_root)
+                        queue_refresh();
+                return;
+        }
         if (mode != Session::k_mode_session)
-                return; /* GTK can't pass on actions that carry text */
+                return;
         if (!set)
                 return end();
 
@@ -1273,13 +1559,13 @@ Host::sequence(std::string_view str,
 }
 
 /* Something asked for an action. The update that follows is the answer. */
-void
-Host::act(uint32_t id,
-          std::string_view action)
+bool
+Host::act(std::function<bool(Session&)> const& ask)
 {
-        if (!m_terminal->m_input_enabled || !m_session.act(id, action))
-                return;
+        if (!m_terminal->m_input_enabled || !ask(m_session))
+                return false;
         after();
+        return true;
 }
 
 void
@@ -1395,7 +1681,7 @@ Host::refresh()
         }
 
         auto const first = !m_root;
-        auto const actions = m_session.actions();
+        auto const accepts = m_session.accepts();
 
         /* Programs take their tree away before they clear the screen, and
          * Orca would read what they had drawn. So the last tree stays for a
@@ -1452,7 +1738,7 @@ Host::refresh()
         for (auto const& [id, object] : m_nodes)
                 if (!shown.contains(id) || platform_role(*tree->get(id)) != object->role ||
                     /* One that no longer has actions keeps its place. */
-                    (platform_kind(*tree->get(id), actions) | (object->kind & KIND_ACTOR)) != object->kind ||
+                    (platform_kind(*tree->get(id), accepts) | (object->kind & (KIND_ACTOR | KIND_EDITABLE))) != object->kind ||
                     parents[id] != object->parent_id)
                         gone.insert(id);
         for (auto const id : gone)
@@ -1511,7 +1797,7 @@ Host::refresh()
                 for (auto const id : shown) {
                         if (m_nodes.contains(id))
                                 continue;
-                        m_nodes[id] = node_new(m_widget, *tree->get(id), actions, parents[id]);
+                        m_nodes[id] = node_new(m_widget, *tree->get(id), accepts, parents[id]);
                         added.insert(id);
                 }
                 m_root = m_nodes[tree->root];
@@ -1650,7 +1936,7 @@ Host::refresh()
                          * what a screen reader then remembers. Before that it
                          * keeps the name until the node is shown. */
                         if (id != leaving)
-                                node_update(object, *tree, *tree->get(id), actions, m_headers.text(id));
+                                node_update(object, *tree, *tree->get(id), accepts, m_headers.text(id));
                         gtk_accessible_set_accessible_parent(GTK_ACCESSIBLE(object),
                                                              parent ? GTK_ACCESSIBLE(parent) : GTK_ACCESSIBLE(m_widget),
                                                              object->next && object->next->widget ?
@@ -1664,7 +1950,7 @@ Host::refresh()
                 update_focus(focus);
                 if (leaving != 0) {
                         node_set_described_by(m_nodes[leaving], leaving_described_by);
-                        node_update(m_nodes[leaving], *tree, *tree->get(leaving), actions, {});
+                        node_update(m_nodes[leaving], *tree, *tree->get(leaving), accepts, {});
                 }
                 if (was_node && was == focus)
                         find_moved(*was_node, *tree->get(focus));

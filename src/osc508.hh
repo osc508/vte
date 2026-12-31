@@ -68,6 +68,8 @@ struct Node {
         std::optional<std::array<int, 4>> bounds;
 
         bool is_text_field() const noexcept;
+        /* Whether the value can have newlines and tabs (§12.1). */
+        bool has_lines() const noexcept;
         Live liveness() const noexcept;
 };
 
@@ -159,6 +161,13 @@ struct Key {
 /* The number of an action that is sent as one (§9.1), or 0. */
 int action_code(std::string_view action) noexcept;
 
+/* The kinds of action that a program takes: those that are sent as numbers,
+ * and those that carry text. */
+struct Accepts {
+        bool numeric{false};
+        bool text{false};
+};
+
 /* One terminal's side of the protocol. */
 class Session {
 public:
@@ -171,23 +180,28 @@ public:
                 return mode >= k_mode_session && mode <= k_mode_text_actions;
         }
 
-        /* The value for DECRPM. GTK can't pass on an action that carries text,
-         * so that mode is permanently reset. */
+        /* The value for DECRPM */
         int mode_value(int mode) const noexcept
         {
-                if (mode == k_mode_text_actions)
-                        return 4;
-                return (mode == k_mode_numeric_actions ? m_actions : m_enabled) ? 1 : 2;
+                auto const set = mode == k_mode_numeric_actions ? m_accepts.numeric :
+                        mode == k_mode_text_actions ? m_accepts.text : m_enabled;
+                return set ? 1 : 2;
         }
 
-        /* Whether the program wants actions, which only counts during a
-         * session (§6.2). */
-        void set_actions(bool actions) noexcept { m_actions = m_enabled && actions; }
-        bool actions() const noexcept { return m_actions; }
+        /* Which actions the program wants, which only counts during a session
+         * (§6.2). */
+        void set_actions(bool actions) noexcept { m_accepts.numeric = m_enabled && actions; }
+        void set_text_actions(bool actions) noexcept { m_accepts.text = m_enabled && actions; }
+        Accepts accepts() const noexcept { return m_accepts; }
 
-        /* Asks the program to do something to a node, if it can be asked and
-         * the node lists it (§9). */
+        /* These ask the program to do something to a node, if it can be asked
+         * and the node lists it (§9). */
         bool act(uint32_t id, std::string_view action);
+        bool act_custom(uint32_t id, uint16_t custom_id);
+        /* Without the control characters that the node's value can't have. */
+        bool set_value(uint32_t id, std::string_view value);
+        bool set_value(uint32_t id, double value);
+        bool set_selection(uint32_t id, Selection selection);
 
         /* Every session needs a new key, also if the mode was already set.
          * Without one there's no session. */
@@ -232,13 +246,15 @@ private:
         };
 
         static std::optional<Params> parse_params(std::string_view str);
+        Node const* accepting(uint32_t id, std::string_view action, bool wanted) const noexcept;
+        void act_text(uint32_t id, std::string_view action, std::string_view json);
         void demand(uint64_t delay, uint64_t now, bool resync);
         void arriving(uint64_t now) noexcept;
         void update(std::string_view json, bool full, uint64_t now);
         void announce(std::string_view json, uint64_t now);
 
         bool m_enabled{false};
-        bool m_actions{false};
+        Accepts m_accepts{};
         bool m_wanted{false};
         std::string m_key{}; /* as sequences have to give it */
         bool m_started_on_alternate{false};
