@@ -156,6 +156,9 @@ struct Key {
         std::string str(char separator) const;
 };
 
+/* The number of an action that is sent as one (§9.1), or 0. */
+int action_code(std::string_view action) noexcept;
+
 /* One terminal's side of the protocol. */
 class Session {
 public:
@@ -168,12 +171,23 @@ public:
                 return mode >= k_mode_session && mode <= k_mode_text_actions;
         }
 
-        /* The value for DECRPM. GTK can't pass on actions, so those modes
-         * are permanently reset. */
+        /* The value for DECRPM. GTK can't pass on an action that carries text,
+         * so that mode is permanently reset. */
         int mode_value(int mode) const noexcept
         {
-                return mode != k_mode_session ? 4 : m_enabled ? 1 : 2;
+                if (mode == k_mode_text_actions)
+                        return 4;
+                return (mode == k_mode_numeric_actions ? m_actions : m_enabled) ? 1 : 2;
         }
+
+        /* Whether the program wants actions, which only counts during a
+         * session (§6.2). */
+        void set_actions(bool actions) noexcept { m_actions = m_enabled && actions; }
+        bool actions() const noexcept { return m_actions; }
+
+        /* Asks the program to do something to a node, if it can be asked and
+         * the node lists it (§9). */
+        bool act(uint32_t id, std::string_view action);
 
         /* Every session needs a new key, also if the mode was already set.
          * Without one there's no session. */
@@ -224,6 +238,7 @@ private:
         void announce(std::string_view json, uint64_t now);
 
         bool m_enabled{false};
+        bool m_actions{false};
         bool m_wanted{false};
         std::string m_key{}; /* as sequences have to give it */
         bool m_started_on_alternate{false};

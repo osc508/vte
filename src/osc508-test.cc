@@ -260,7 +260,7 @@ check_keys()
 
         auto session = Session{};
         session.enable(false, 0, Key{{1, 65535, 3}});
-        expect(session.take_replies() == "\e[?508;1;1;4;1024;10000;4;1;65535;3y", "capabilities");
+        expect(session.take_replies() == "\e[?508;1;1;4;1024;10000;5;1;65535;3y", "capabilities");
         session.sequence(update(""), 200, 0);
         session.sequence(update(":k=1.65535.4"), 200, 0);
         expect(!session.tree() && session.take_replies().empty(), "wrong ones");
@@ -277,6 +277,49 @@ check_keys()
 
         session.enable(false, 0, std::nullopt);
         expect(!session.enabled() && session.take_replies().empty(), "no randomness");
+        return failed;
+}
+
+/* Actions go to programs that asked for them, and only those a node lists. */
+static int
+check_actions()
+{
+        auto failed = 0;
+        auto const expect = [&](bool ok, char const* what) {
+                if (ok)
+                        return;
+                fmt::println("FAIL actions: {}", what);
+                ++failed;
+        };
+        auto const update = [] {
+                auto const str = std::string{R"({"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[
+                        {"id":1,"role":"group","children":[65541]},
+                        {"id":65541,"role":"button","label":"Save","actions":["click","show_context_menu","set_value","fly"]}]})"};
+                auto encoded = std::string(simdutf::base64_length_from_binary(str.size()), '\0');
+                simdutf::binary_to_base64(str.data(), str.size(), encoded.data());
+                return "t=update:f=1:k=1.2.3;" + encoded;
+        }();
+        auto const key = Key{{1, 2, 3}};
+
+        auto session = Session{};
+        session.set_actions(true);
+        expect(!session.actions() && session.mode_value(2509) == 2, "set before the session");
+        session.enable(false, 0, key);
+        session.sequence(update, update.size(), 0);
+        session.take_replies();
+        expect(!session.act(65541, "click") && session.take_replies().empty(), "a program that didn't ask");
+        session.set_actions(true);
+        expect(session.mode_value(2509) == 1 && session.mode_value(2510) == 4, "modes");
+        expect(session.act(65541, "click") && session.take_replies() == "\e[?508;4;1;5;1y", "click");
+        expect(session.act(65541, "show_context_menu") && session.take_replies() == "\e[?508;4;1;5;10y", "a menu");
+        expect(!session.act(65541, "focus"), "one that isn't listed");
+        expect(!session.act(65541, "set_value") && !session.act(65541, "fly"), "ones without a number");
+        expect(!session.act(1, "click") && !session.act(7, "click"), "other nodes");
+        session.enable(false, 0, key);
+        expect(!session.actions(), "a new session");
+        session.set_actions(true);
+        session.end();
+        expect(!session.actions() && !session.act(65541, "click") && session.take_replies().empty(), "after the end");
         return failed;
 }
 
@@ -527,7 +570,7 @@ main(int argc, char* argv[])
                 return 2;
         auto updates = std::ifstream{argv[1]}, messages = std::ifstream{argv[2]};
         auto const u = json::parse(updates), m = json::parse(messages);
-        auto const failed = check_updates(u) + check_messages(m) + check_names() + check_keys() + check_edits() + check_moves() + check_headers();
+        auto const failed = check_updates(u) + check_messages(m) + check_names() + check_keys() + check_actions() + check_edits() + check_moves() + check_headers();
         fmt::println("{} updates, {} messages, {} failed", u.size(), m.size(), failed);
         return failed ? 1 : 0;
 }

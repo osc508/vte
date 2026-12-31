@@ -500,8 +500,9 @@ Session::enable(bool alternate_screen,
         m_enabled = true;
         m_key = key->str('.');
         m_started_on_alternate = alternate_screen;
-        /* Version 1, the limits in KiB, 4 for bounds, and the key (§5.1). */
-        m_replies += "\e[?508;1;1;4;1024;10000;4;" + key->str(';') + "y";
+        /* Version 1, the limits in KiB, 1 for numeric actions and 4 for bounds,
+         * and the key (§5.1). */
+        m_replies += "\e[?508;1;1;4;1024;10000;5;" + key->str(';') + "y";
         if (m_wanted)
                 demand(k_demand_retry, now, false);
 }
@@ -512,6 +513,7 @@ void
 Session::end() noexcept
 {
         m_enabled = false;
+        m_actions = false;
         m_key.clear();
         m_foreground.reset();
         m_tree.reset();
@@ -520,6 +522,30 @@ Session::end() noexcept
         m_bad_trees = 0;
         m_replies.clear();
         m_announcements.clear();
+}
+
+int
+action_code(std::string_view action) noexcept
+{
+        static constexpr auto actions = std::array{
+                "click"sv, "focus"sv, "expand"sv, "collapse"sv, "increment"sv, "decrement"sv,
+                "scroll_into_view"sv, "scroll_up"sv, "scroll_down"sv, "show_context_menu"sv, "dismiss"sv,
+        };
+        auto const it = std::ranges::find(actions, action);
+        return it == actions.end() ? 0 : int(it - actions.begin()) + 1;
+}
+
+bool
+Session::act(uint32_t id,
+             std::string_view action)
+{
+        auto const code = action_code(action);
+        auto const node = m_actions && m_tree ? m_tree->get(id) : nullptr;
+        if (!node || code == 0 || std::ranges::find(node->actions, action) == node->actions.end())
+                return false;
+        m_replies += "\e[?508;4;" + std::to_string(id >> 16) + ";" + std::to_string(id & 0xffff) +
+                ";" + std::to_string(code) + "y";
+        return true;
 }
 
 void

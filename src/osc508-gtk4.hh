@@ -48,6 +48,7 @@ public:
         int report_mode(int mode);
         void set_mode(int mode, bool set, bool alternate_screen);
         void sequence(std::string_view str, size_t length);
+        void act(uint32_t id, std::string_view action);
         void screen_changed(bool alternate_screen);
         void end();
         void focus_changed();

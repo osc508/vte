@@ -49,7 +49,7 @@ struct VteOsc508Node {
         GtkAccessibleRole role;
         unsigned kind;
         GtkATContext* at_context;
-        GtkWidget* secret; /* stands in for a node that holds a password */
+        GtkWidget* widget; /* stands in for a node that holds a password or takes actions */
         /* Not references: the host unlinks nodes before they go. */
         GtkWidget* terminal;
         VteOsc508Node* parent;
@@ -75,10 +75,12 @@ struct VteOsc508NodeClass {
 enum { PROP_ACCESSIBLE_ROLE = 1 };
 
 static GType vte_osc508_node_get_type(void);
-#define NODE(obj) (reinterpret_cast<VteOsc508Node*>(obj))
+#define NODE(obj) (node_of(obj))
 
+static VteOsc508Node* node_of(void* object);
 static GtkWidget* secret_new(VteOsc508Node* node);
-static bool is_secret(void* object);
+static GtkWidget* actor_new(VteOsc508Node* node);
+static bool is_stand_in(void* object);
 
 static GtkATContext*
 node_get_at_context(GtkAccessible* accessible)
@@ -88,7 +90,7 @@ node_get_at_context(GtkAccessible* accessible)
                 if (!self->terminal)
                         return nullptr;
                 self->at_context = gtk_at_context_create(self->role,
-                                                         self->secret ? GTK_ACCESSIBLE(self->secret) : accessible,
+                                                         self->widget ? GTK_ACCESSIBLE(self->widget) : accessible,
                                                          gtk_widget_get_display(self->terminal));
         }
         return self->at_context ? GTK_AT_CONTEXT(g_object_ref(self->at_context)) : nullptr;
@@ -116,7 +118,7 @@ ref_accessible(void* object)
 static GtkAccessible*
 ref_node(VteOsc508Node* node)
 {
-        return ref_accessible(node && node->secret ? static_cast<void*>(node->secret) : node);
+        return ref_accessible(node && node->widget ? static_cast<void*>(node->widget) : node);
 }
 
 static GtkAccessible*
@@ -140,7 +142,7 @@ node_get_next_accessible_sibling(GtkAccessible* accessible)
          * change at any time. */
         if (!self->parent && self->terminal) {
                 auto child = gtk_widget_get_first_child(self->terminal);
-                while (child && is_secret(child))
+                while (child && is_stand_in(child))
                         child = gtk_widget_get_next_sibling(child);
                 return ref_accessible(child);
         }
@@ -295,7 +297,23 @@ G_DEFINE_TYPE_WITH_CODE(VteOsc508Node, vte_osc508_node, G_TYPE_OBJECT,
 /* GTK decides by type whether an object has text or a number. Orca reads the
  * text of one that has it, even if that's empty, rather than its name. So
  * only nodes with either get the interface for it. */
-enum { KIND_TEXT = 1 << 0, KIND_RANGE = 1 << 1, KIND_SECRET = 1 << 2 };
+enum { KIND_TEXT = 1 << 0, KIND_RANGE = 1 << 1, KIND_SECRET = 1 << 2, KIND_ACTOR = 1 << 3 };
+
+static void
+add_kind_interfaces(GType type,
+                    unsigned kind)
+{
+        if (kind & KIND_TEXT) {
+                static auto const info = GInterfaceInfo{
+                        GInterfaceInitFunc(reinterpret_cast<void (*)(void)>(node_accessible_text_init)), nullptr, nullptr};
+                g_type_add_interface_static(type, GTK_TYPE_ACCESSIBLE_TEXT, &info);
+        }
+        if (kind & KIND_RANGE) {
+                static auto const info = GInterfaceInfo{
+                        GInterfaceInitFunc(reinterpret_cast<void (*)(void)>(node_accessible_range_init)), nullptr, nullptr};
+                g_type_add_interface_static(type, GTK_TYPE_ACCESSIBLE_RANGE, &info);
+        }
+}
 
 static GType
 node_type(unsigned kind)
@@ -310,16 +328,7 @@ node_type(unsigned kind)
                 type = g_type_register_static_simple(vte_osc508_node_get_type(), names[kind],
                                                      sizeof(VteOsc508NodeClass), nullptr,
                                                      sizeof(VteOsc508Node), nullptr, GTypeFlags(0));
-                if (kind & KIND_TEXT) {
-                        static auto const info = GInterfaceInfo{
-                                GInterfaceInitFunc(reinterpret_cast<void (*)(void)>(node_accessible_text_init)), nullptr, nullptr};
-                        g_type_add_interface_static(type, GTK_TYPE_ACCESSIBLE_TEXT, &info);
-                }
-                if (kind & KIND_RANGE) {
-                        static auto const info = GInterfaceInfo{
-                                GInterfaceInitFunc(reinterpret_cast<void (*)(void)>(node_accessible_range_init)), nullptr, nullptr};
-                        g_type_add_interface_static(type, GTK_TYPE_ACCESSIBLE_RANGE, &info);
-                }
+                add_kind_interfaces(type, kind);
         }
         return type;
 }
@@ -335,7 +344,7 @@ vte_osc508_node_dispose(GObject* object)
         /* The context refers back to the node as it goes, so this can't wait
          * for finalize. */
         g_clear_object(&NODE(object)->at_context);
-        g_clear_pointer(&NODE(object)->secret, gtk_widget_unparent);
+        g_clear_pointer(&NODE(object)->widget, gtk_widget_unparent);
         G_OBJECT_CLASS(vte_osc508_node_parent_class)->dispose(object);
 }
 
@@ -375,6 +384,65 @@ vte_osc508_node_class_init(VteOsc508NodeClass* klass)
         g_object_class_override_property(object_class, PROP_ACCESSIBLE_ROLE, "accessible-role");
 }
 
+/* Actions
+ *
+ * GTK only tells AT-SPI about the actions of widgets. For most widgets those
+ * are the actions of the widget's class that are enabled. Orca looks for them
+ * by name, and these are the names that it knows. */
+
+struct Action {
+        char const* name; /* for AT-SPI */
+        char const* osc508_name;
+};
+
+static constexpr Action k_actions[] = {
+        {"click", "click"},
+        {"focus", "focus"},
+        {"expand", "expand"},
+        {"collapse", "collapse"},
+        {"increment", "increment"},
+        {"decrement", "decrement"},
+        {"scroll-into-view", "scroll_into_view"},
+        {"scroll-up", "scroll_up"},
+        {"scroll-down", "scroll_down"},
+        {"show-context-menu", "show_context_menu"},
+        {"dismiss", "dismiss"},
+};
+
+static bool
+has_actions(Node const& node)
+{
+        return std::ranges::any_of(node.actions, [](auto const& action) {
+                return vte::osc508::action_code(action) != 0;
+        });
+}
+
+static void
+install_actions(GtkWidgetClass* klass)
+{
+        for (auto const& action : k_actions)
+                gtk_widget_class_install_action(klass, action.name, nullptr,
+                                                [](GtkWidget* widget, char const* name, GVariant*) {
+                        auto const node = NODE(widget);
+                        auto const host = node->terminal ?
+                                static_cast<vte::osc508::Host*>(g_object_get_data(G_OBJECT(node->terminal), k_host_key)) : nullptr;
+                        for (auto const& a : k_actions)
+                                if (host && g_str_equal(a.name, name))
+                                        host->act(node->id, a.osc508_name);
+                });
+}
+
+/* Offers the actions that the node lists. */
+static void
+enable_actions(GtkWidget* widget,
+               Node const& node,
+               bool wanted)
+{
+        for (auto const& action : k_actions)
+                gtk_widget_action_set_enabled(widget, action.name,
+                                              wanted && std::ranges::find(node.actions, action.osc508_name) != node.actions.end());
+}
+
 /* A password field
  *
  * Screen readers read out the keys that are typed, unless the field has the
@@ -400,10 +468,93 @@ struct VteOsc508SecretClass {
 static GType vte_osc508_secret_get_type(void);
 #define SECRET(obj) (reinterpret_cast<VteOsc508Secret*>(obj))
 
+/* A node with actions
+ *
+ * It has a widget that GTK is given in its place too, for the same reason and
+ * in the same way. */
+
+struct VteOsc508Actor {
+        GtkWidget parent_instance;
+
+        VteOsc508Node* node; /* not a reference: the node unparents it first */
+};
+
+struct VteOsc508ActorClass {
+        GtkWidgetClass parent_class;
+};
+
+static GType vte_osc508_actor_get_type(void);
+#define ACTOR(obj) (reinterpret_cast<VteOsc508Actor*>(obj))
+
 static bool
-is_secret(void* object)
+is_stand_in(void* object)
 {
-        return G_TYPE_CHECK_INSTANCE_TYPE(object, vte_osc508_secret_get_type());
+        return G_TYPE_CHECK_INSTANCE_TYPE(object, vte_osc508_secret_get_type()) ||
+                G_TYPE_CHECK_INSTANCE_TYPE(object, vte_osc508_actor_get_type());
+}
+
+/* The node that an object is, or stands in for. Something can still hold on to
+ * a widget whose node has gone, and that gets one with nothing in it. */
+static VteOsc508Node*
+node_of(void* object)
+{
+        static auto nothing = VteOsc508Node{};
+        if (G_TYPE_CHECK_INSTANCE_TYPE(object, vte_osc508_node_get_type()))
+                return reinterpret_cast<VteOsc508Node*>(object);
+        auto const node = G_TYPE_CHECK_INSTANCE_TYPE(object, vte_osc508_actor_get_type()) ?
+                ACTOR(object)->node : SECRET(object)->node;
+        return node ? node : &nothing;
+}
+
+static void
+actor_accessible_init(GtkAccessibleInterface* iface)
+{
+        node_accessible_init(iface);
+        /* Not until the node has made one, which it does for itself. */
+        iface->get_at_context = [](GtkAccessible* self) -> GtkATContext* {
+                auto const context = NODE(self)->at_context;
+                return context ? GTK_AT_CONTEXT(g_object_ref(context)) : nullptr;
+        };
+}
+
+G_DEFINE_TYPE_WITH_CODE(VteOsc508Actor, vte_osc508_actor, GTK_TYPE_WIDGET,
+                        G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE, actor_accessible_init))
+
+static void
+vte_osc508_actor_init(VteOsc508Actor*)
+{
+}
+
+static void
+vte_osc508_actor_dispose(GObject* object)
+{
+        ACTOR(object)->node = nullptr;
+        G_OBJECT_CLASS(vte_osc508_actor_parent_class)->dispose(object);
+}
+
+static void
+vte_osc508_actor_class_init(VteOsc508ActorClass* klass)
+{
+        G_OBJECT_CLASS(klass)->dispose = vte_osc508_actor_dispose;
+        install_actions(GTK_WIDGET_CLASS(klass));
+}
+
+static GType
+actor_type(unsigned kind)
+{
+        static GType types[4]{};
+        kind &= KIND_TEXT | KIND_RANGE;
+        auto& type = types[kind];
+        if (kind == 0)
+                return vte_osc508_actor_get_type();
+        if (type == 0) {
+                static char const* const names[] = {nullptr, "VteOsc508TextActor", "VteOsc508RangeActor", "VteOsc508TextRangeActor"};
+                type = g_type_register_static_simple(vte_osc508_actor_get_type(), names[kind],
+                                                     sizeof(VteOsc508ActorClass), nullptr,
+                                                     sizeof(VteOsc508Actor), nullptr, GTypeFlags(0));
+                add_kind_interfaces(type, kind);
+        }
+        return type;
 }
 
 static void
@@ -500,14 +651,26 @@ vte_osc508_secret_class_init(VteOsc508SecretClass* klass)
         };
         gtk_editable_install_properties(object_class, 1);
         gtk_widget_class_set_accessible_role(GTK_WIDGET_CLASS(klass), GTK_ACCESSIBLE_ROLE_TEXT_BOX);
+        install_actions(GTK_WIDGET_CLASS(klass));
 }
 
 static void
-secret_realize(GtkWidget* secret)
+stand_in_realize(GtkWidget* widget)
 {
-        auto const terminal = gtk_widget_get_parent(secret);
+        auto const terminal = gtk_widget_get_parent(widget);
         if (terminal && gtk_widget_get_realized(terminal))
-                gtk_widget_realize(secret);
+                gtk_widget_realize(widget);
+}
+
+static GtkWidget*
+stand_in_add(GtkWidget* widget,
+             VteOsc508Node* node)
+{
+        gtk_widget_set_child_visible(widget, false);
+        /* Ahead of the terminal's own children, so that none leads to it. */
+        gtk_widget_insert_after(widget, node->terminal, nullptr);
+        stand_in_realize(widget);
+        return widget;
 }
 
 static GtkWidget*
@@ -515,11 +678,15 @@ secret_new(VteOsc508Node* node)
 {
         auto const secret = GTK_WIDGET(g_object_new(vte_osc508_secret_get_type(), nullptr));
         SECRET(secret)->node = node;
-        gtk_widget_set_child_visible(secret, false);
-        /* Ahead of the terminal's own children, so that none leads to it. */
-        gtk_widget_insert_after(secret, node->terminal, nullptr);
-        secret_realize(secret);
-        return secret;
+        return stand_in_add(secret, node);
+}
+
+static GtkWidget*
+actor_new(VteOsc508Node* node)
+{
+        auto const actor = GTK_WIDGET(g_object_new(actor_type(node->kind), nullptr));
+        ACTOR(actor)->node = node;
+        return stand_in_add(actor, node);
 }
 
 /* What GTK is told about a node */
@@ -590,12 +757,14 @@ platform_role(Node const& node)
 }
 
 static unsigned
-platform_kind(Node const& node)
+platform_kind(Node const& node,
+              bool actions)
 {
         auto const text = label_is_text(node) || node.is_text_field() || node.role == "document" || node.role == "code" ||
                 node.role == "log";
         auto const secret = node.is_protected && platform_role(node) == GTK_ACCESSIBLE_ROLE_TEXT_BOX;
-        return (text ? KIND_TEXT : 0) | (node.num ? KIND_RANGE : 0) | (secret ? KIND_SECRET : 0);
+        return (text ? KIND_TEXT : 0) | (node.num ? KIND_RANGE : 0) | (secret ? KIND_SECRET : 0) |
+                (!secret && actions && has_actions(node) ? KIND_ACTOR : 0);
 }
 
 static bool
@@ -723,16 +892,20 @@ set_hidden(VteOsc508Node* self,
 static VteOsc508Node*
 node_new(GtkWidget* terminal,
          Node const& node,
+         bool actions,
          uint32_t parent_id)
 {
-        auto const self = NODE(g_object_new(node_type(platform_kind(node)), nullptr));
+        auto const kind = platform_kind(node, actions);
+        auto const self = NODE(g_object_new(node_type(kind), nullptr));
         self->id = node.id;
         self->role = platform_role(node);
-        self->kind = platform_kind(node);
+        self->kind = kind;
         self->terminal = terminal;
         self->parent_id = parent_id;
         if (self->kind & KIND_SECRET)
-                self->secret = secret_new(self);
+                self->widget = secret_new(self);
+        else if (self->kind & KIND_ACTOR)
+                self->widget = actor_new(self);
         /* Until it's linked into the tree. Showing it says it was added. */
         set_hidden(self, true);
         return self;
@@ -788,12 +961,15 @@ static void
 node_update(VteOsc508Node* self,
             Tree const& tree,
             Node const& node,
+            bool actions,
             std::string_view headers)
 {
         auto const accessible = GTK_ACCESSIBLE(self);
         /* The terminal can have been hidden and shown again. */
-        if (self->secret)
-                secret_realize(self->secret);
+        if (self->widget) {
+                stand_in_realize(self->widget);
+                enable_actions(self->widget, node, actions);
+        }
 
         auto const property = [&](GtkAccessibleProperty p, auto const& v) {
                 if (!v)
@@ -1055,8 +1231,14 @@ Host::set_mode(int mode,
                bool set,
                bool alternate_screen)
 {
+        if (mode == Session::k_mode_numeric_actions) {
+                m_session.set_actions(set);
+                if (m_root)
+                        queue_refresh();
+                return;
+        }
         if (mode != Session::k_mode_session)
-                return; /* GTK can't pass on actions to anything but widgets */
+                return; /* GTK can't pass on actions that carry text */
         if (!set)
                 return end();
 
@@ -1087,6 +1269,16 @@ Host::sequence(std::string_view str,
                size_t length)
 {
         m_session.sequence(str, length, now());
+        after();
+}
+
+/* Something asked for an action. The update that follows is the answer. */
+void
+Host::act(uint32_t id,
+          std::string_view action)
+{
+        if (!m_terminal->m_input_enabled || !m_session.act(id, action))
+                return;
         after();
 }
 
@@ -1203,6 +1395,7 @@ Host::refresh()
         }
 
         auto const first = !m_root;
+        auto const actions = m_session.actions();
 
         /* Programs take their tree away before they clear the screen, and
          * Orca would read what they had drawn. So the last tree stays for a
@@ -1258,7 +1451,8 @@ Host::refresh()
         auto gone = std::set<uint32_t>{};
         for (auto const& [id, object] : m_nodes)
                 if (!shown.contains(id) || platform_role(*tree->get(id)) != object->role ||
-                    platform_kind(*tree->get(id)) != object->kind ||
+                    /* One that no longer has actions keeps its place. */
+                    (platform_kind(*tree->get(id), actions) | (object->kind & KIND_ACTOR)) != object->kind ||
                     parents[id] != object->parent_id)
                         gone.insert(id);
         for (auto const id : gone)
@@ -1317,7 +1511,7 @@ Host::refresh()
                 for (auto const id : shown) {
                         if (m_nodes.contains(id))
                                 continue;
-                        m_nodes[id] = node_new(m_widget, *tree->get(id), parents[id]);
+                        m_nodes[id] = node_new(m_widget, *tree->get(id), actions, parents[id]);
                         added.insert(id);
                 }
                 m_root = m_nodes[tree->root];
@@ -1456,11 +1650,11 @@ Host::refresh()
                          * what a screen reader then remembers. Before that it
                          * keeps the name until the node is shown. */
                         if (id != leaving)
-                                node_update(object, *tree, *tree->get(id), m_headers.text(id));
+                                node_update(object, *tree, *tree->get(id), actions, m_headers.text(id));
                         gtk_accessible_set_accessible_parent(GTK_ACCESSIBLE(object),
                                                              parent ? GTK_ACCESSIBLE(parent) : GTK_ACCESSIBLE(m_widget),
-                                                             object->next && object->next->secret ?
-                                                             GTK_ACCESSIBLE(object->next->secret) :
+                                                             object->next && object->next->widget ?
+                                                             GTK_ACCESSIBLE(object->next->widget) :
                                                              reinterpret_cast<GtkAccessible*>(object->next));
                 }
                 for (auto const id : ordered)
@@ -1470,7 +1664,7 @@ Host::refresh()
                 update_focus(focus);
                 if (leaving != 0) {
                         node_set_described_by(m_nodes[leaving], leaving_described_by);
-                        node_update(m_nodes[leaving], *tree, *tree->get(leaving), {});
+                        node_update(m_nodes[leaving], *tree, *tree->get(leaving), actions, {});
                 }
                 if (was_node && was == focus)
                         find_moved(*was_node, *tree->get(focus));
