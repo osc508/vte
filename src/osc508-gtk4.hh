@@ -51,7 +51,9 @@ public:
         void screen_changed(bool alternate_screen);
         void end();
         void focus_changed();
-        void key_pressed() noexcept { m_key_time = now(); }
+        void key_pressed(unsigned keyval, unsigned modifiers) noexcept;
+        /* An input method can give text without a key that the terminal sees. */
+        void text_committed() noexcept { key_pressed(0, 0); }
         void flush();
         /* Whether a program that is starting may be about to describe itself */
         bool holds_text() const noexcept;
@@ -86,6 +88,8 @@ private:
         void drop_nodes();
         void update_focus(std::optional<uint32_t> id);
         void present_name(uint32_t id, std::string const& name);
+        void find_moved(Node const& before, Node const& node);
+        void present_move();
         void announce(std::string const& text, bool assertive);
 
         GtkWidget* m_widget;
@@ -106,6 +110,17 @@ private:
         uint64_t m_end{0};
         uint64_t m_later{0};
         uint64_t m_key_time{0};
+        /* The last key moves the caret in some programs, and screen readers
+         * don't know it */
+        bool m_key_unknown{false};
+        /* It adds or takes away lines, where it's not a command */
+        bool m_key_edits{false};
+        /* Nothing has come of it yet */
+        bool m_key_pending{false};
+        /* Where that took the caret, until it's said, and when it last moved */
+        Move m_move{Move::eNONE};
+        uint64_t m_moved{0};
+        uint64_t m_move_due{0};
 
         std::shared_ptr<Tree const> m_shown_tree{};
         std::map<uint32_t, VteOsc508Node*> m_nodes{}; /* each holds a reference */

@@ -5018,6 +5018,10 @@ Terminal::im_commit(std::string_view const& str)
         _vte_debug_print(vte::debug::category::EVENTS,
                          "Input method committed `{}'",
                          str);
+#if WITH_A11Y && VTE_GTK == 4
+        if (m_osc508)
+                m_osc508->text_committed();
+#endif
         send_child(str);
 
 	/* Committed text was committed because the user pressed a key, so
@@ -5432,7 +5436,7 @@ Terminal::widget_key_press(vte::platform::KeyEvent const& event)
                         set_pointer_autohidden(true);
 #if WITH_A11Y && VTE_GTK == 4
                         if (m_osc508)
-                                m_osc508->key_pressed();
+                                m_osc508->key_pressed(keyval, m_modifiers);
 #endif
 		}
 

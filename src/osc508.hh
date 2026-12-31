@@ -112,6 +112,22 @@ struct Edit {
  * letters was typed or deleted. */
 Edit find_edit(std::u32string_view before, std::u32string_view after, size_t caret) noexcept;
 
+/* Where a caret has moved to without an edit */
+enum class Move {
+        eNONE,
+        eCHARACTER,
+        eWORD,
+        eLINE,
+        eSCROLLED, /* to a line of another part of the same text */
+};
+
+/* Programs with a long text only send the part of it that's shown, so a caret
+ * that moves past the edge changes the text too. */
+Move find_move(std::u32string_view before,
+               size_t old_caret,
+               std::u32string_view after,
+               size_t caret);
+
 struct Announcement {
         std::string text;
         bool assertive;

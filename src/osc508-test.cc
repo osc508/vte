@@ -278,6 +278,76 @@ check_edits()
         return failed;
 }
 
+/* What is said when a key that a screen reader doesn't know moves the caret. */
+static int
+check_moves()
+{
+        auto failed = 0;
+        auto const expect = [&](std::u32string const& before, size_t old_caret, std::u32string const& after, size_t caret, Move want) {
+                auto const got = find_move(before, old_caret, after, caret);
+                if (got != want) {
+                        fmt::println("FAILED move from {} of {} to {} of {} characters: {}, not {}", old_caret, before.size(),
+                                     caret, after.size(), int(got), int(want));
+                        ++failed;
+                }
+        };
+        auto const text = std::u32string{U"use a;\nmod b;\n\nfn c() {}"};
+        expect(text, 0, text, 0, Move::eNONE);
+        expect(text, 0, text, 7, Move::eLINE);
+        expect(text, 7, text, 0, Move::eLINE);
+        expect(text, 6, text, 7, Move::eLINE);
+        expect(text, 7, text, 14, Move::eLINE);
+        expect(text, 14, text, 15, Move::eLINE);
+        expect(text, 0, text, 1, Move::eCHARACTER);
+        expect(text, 0, text, 4, Move::eWORD);
+        /* Carets past the end */
+        expect(text, 0, text, 99, Move::eLINE);
+        expect(text, 99, text, text.size(), Move::eNONE);
+        /* Characters, not bytes */
+        expect(U"\U0001F600\u00e5b", 0, U"\U0001F600\u00e5b", 1, Move::eCHARACTER);
+        expect(U"\u65e5\u672c\n\u8a9e", 1, U"\u65e5\u672c\n\u8a9e", 3, Move::eLINE);
+
+        /* The window moved over the text. */
+        expect(U"aaa\nbbb\nccc", 8, U"bbb\nccc\nddd", 8, Move::eSCROLLED);
+        expect(U"bbb\nccc\nddd", 0, U"aaa\nbbb\nccc", 0, Move::eSCROLLED);
+        expect(U"a\nb\nc\nd", 6, U"c\nd\ne\nf", 6, Move::eSCROLLED);
+        /* Also if the last line ends too, as in Helix */
+        expect(U"a\nb\nc\nd\n", 6, U"b\nc\nd\ne\n", 6, Move::eSCROLLED);
+        expect(U"b\nc\nd\n\n", 0, U"a\nb\nc\nd\n", 0, Move::eSCROLLED);
+        /* By a page, with two lines left */
+        expect(U"a\nb\nc\nd\ne\nf", 0, U"e\nf\ng\nh\ni\nj", 0, Move::eSCROLLED);
+        expect(U"e\nf\ng\nh\ni\nj", 0, U"a\nb\nc\nd\ne\nf", 0, Move::eSCROLLED);
+        /* By a page or more, with next to nothing left */
+        expect(U"a\nb\nc\nd\n\nf", 0, U"\nf\ng\nh\ni\nj", 0, Move::eSCROLLED);
+        expect(U"a\nb\nc\n}\n", 0, U"d\n}\n\ne\nf\ng\nh\n", 0, Move::eSCROLLED);
+        expect(U"a\nb\nc\nd", 6, U"d\ne\nf\ng", 6, Move::eNONE);
+        /* Too short to tell */
+        expect(U"a\nb", 0, U"c\nd", 0, Move::eNONE);
+        expect(U"a\nb\nc", 0, U"", 0, Move::eNONE);
+
+        /* Edits */
+        expect(text, 0, U"X" + text, 1, Move::eNONE);
+        expect(U"abc", 2, U"abd", 3, Move::eNONE);
+        expect(U"a\n\n", 0, U"\n\nb", 0, Move::eNONE);
+        expect(U"", 0, U"a", 1, Move::eNONE);
+        /* Among lines that are alike */
+        expect(U"foo\nfoo", 3, U"foox\nfoo", 4, Move::eNONE);
+        expect(U"}\n}\n}", 0, U" }\n}\n}", 1, Move::eNONE);
+        expect(U"x}\n}\n}", 1, U"}\n}\n}", 0, Move::eNONE);
+        /* A line more or less in the middle */
+        expect(U"a\nb\nc\nd", 2, U"a\nc\nd\ne", 2, Move::eNONE);
+        expect(U"a\nb\nc", 1, U"a\n\nb\nc", 2, Move::eNONE);
+        /* A line deleted near the top of a window, so that one comes up at the bottom */
+        expect(U"a\nb\nc\nd\ne\nf\ng\nh", 2, U"a\nc\nd\ne\nf\ng\nh\ni", 2, Move::eNONE);
+
+        /* Too many lines to look through */
+        auto many = std::u32string{};
+        for (auto i = 0; i < 8000; ++i)
+                many += U"a\n";
+        expect(many + U"b", 0, U"b\n" + many, 0, Move::eNONE);
+        return failed;
+}
+
 /* The headers that are said as the focus moves from cell to cell. */
 static int
 check_headers()
@@ -412,7 +482,7 @@ main(int argc, char* argv[])
                 return 2;
         auto updates = std::ifstream{argv[1]}, messages = std::ifstream{argv[2]};
         auto const u = json::parse(updates), m = json::parse(messages);
-        auto const failed = check_updates(u) + check_messages(m) + check_names() + check_keys() + check_edits() + check_headers();
+        auto const failed = check_updates(u) + check_messages(m) + check_names() + check_keys() + check_edits() + check_moves() + check_headers();
         fmt::println("{} updates, {} messages, {} failed", u.size(), m.size(), failed);
         return failed ? 1 : 0;
 }

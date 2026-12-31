@@ -25,6 +25,7 @@
 #include <set>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <sys/random.h>
 
@@ -744,6 +745,94 @@ find_edit(std::u32string_view before,
         auto const start = same_start(shorter - after_caret);
         auto const end = same_end(shorter - start);
         return {start, before.size() - start - end, after.size() - start - end};
+}
+
+/* Whether @after is another part of the text that @before is a part of: the
+ * same lines, further up or down, or none of them after a jump. */
+static bool
+is_scrolled(std::u32string_view before,
+            std::u32string_view after)
+{
+        /* More than any window shows. It keeps this from taking long. */
+        constexpr auto k_max_lines = size_t{1000};
+
+        auto const split = [](std::u32string_view str) {
+                auto lines = std::vector<std::u32string_view>{};
+                /* The end of the last line isn't one more. */
+                if (str.ends_with(U'\n'))
+                        str.remove_suffix(1);
+                while (lines.size() <= k_max_lines) {
+                        auto const end = str.find(U'\n');
+                        lines.push_back(str.substr(0, end));
+                        if (end == str.npos)
+                                break;
+                        str.remove_prefix(end + 1);
+                }
+                return lines;
+        };
+        auto const a = split(before), b = split(after);
+        if (a.size() > k_max_lines || b.size() > k_max_lines)
+                return false;
+
+        /* Half of the lines have to be the same, or two that aren't empty, as
+         * paging leaves little more. Empty lines alone say nothing about where
+         * they're from. */
+        auto const most = std::max(a.size(), b.size());
+        auto const overlaps = [&](auto const& upper, auto const& lower) {
+                for (auto by = size_t{1}; by < upper.size(); ++by) {
+                        auto const same = std::min(upper.size() - by, lower.size());
+                        auto const from = upper.begin() + by;
+                        if (!std::equal(from, from + same, lower.begin()))
+                                continue;
+                        auto const filled = std::count_if(from, from + same, [](auto line) { return !line.empty(); });
+                        if (filled >= (same * 2 >= most ? 1 : 2))
+                                return true;
+                }
+                return false;
+        };
+        if (overlaps(a, b) || overlaps(b, a))
+                return true;
+
+        /* A jump further away leaves nothing in common but lines that a text
+         * has many of, such as a closing bracket. An edit leaves most lines,
+         * if perhaps in other places. */
+        if (a.size() < 3 || b.size() < 3)
+                return false;
+        auto const known = std::set<std::u32string_view>(a.begin(), a.end());
+        auto filled = size_t{0}, same = size_t{0};
+        for (auto const line : b) {
+                if (line.empty())
+                        continue;
+                ++filled;
+                same += known.contains(line);
+        }
+        return same * 4 < filled;
+}
+
+Move
+find_move(std::u32string_view before,
+          size_t old_caret,
+          std::u32string_view after,
+          size_t caret)
+{
+        if (before != after) {
+                /* Typing among lines that are alike can look like scrolling,
+                 * but it stays within its line. */
+                auto const edit = find_edit(before, after, caret);
+                if (before.substr(edit.start, edit.removed).find(U'\n') == before.npos &&
+                    after.substr(edit.start, edit.inserted).find(U'\n') == after.npos)
+                        return Move::eNONE;
+                return is_scrolled(before, after) ? Move::eSCROLLED : Move::eNONE;
+        }
+
+        old_caret = std::min(old_caret, before.size());
+        caret = std::min(caret, after.size());
+        if (old_caret == caret)
+                return Move::eNONE;
+        auto const first = std::min(old_caret, caret), last = std::max(old_caret, caret);
+        if (after.substr(first, last - first).find(U'\n') != after.npos)
+                return Move::eLINE;
+        return last - first == 1 ? Move::eCHARACTER : Move::eWORD;
 }
 
 } // namespace vte::osc508

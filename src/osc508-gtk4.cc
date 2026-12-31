@@ -28,6 +28,8 @@
 #include <set>
 #include <unistd.h>
 
+#include <glib/gi18n-lib.h>
+
 #include "vteinternal.hh"
 #include "vteaccess-gtk4.h"
 #include "osc508-gtk4.hh"
@@ -1220,7 +1222,8 @@ Host::refresh()
         auto const was = m_focused ? m_focused->id : 0;
         auto const was_node = was != 0 && m_shown_tree ? m_shown_tree->get(was) : nullptr;
         auto const was_checked = was_node ? was_node->checked : std::nullopt;
-        m_shown_tree = tree;
+        /* Kept until the end, so that the old node is. */
+        auto const was_tree = std::exchange(m_shown_tree, tree);
 
         /* The nodes that are shown: reachable, and not hidden. */
         auto shown = std::set<uint32_t>{};
@@ -1467,6 +1470,11 @@ Host::refresh()
                         node_set_described_by(m_nodes[leaving], leaving_described_by);
                         node_update(m_nodes[leaving], *tree, *tree->get(leaving), {});
                 }
+                if (was_node && was == focus)
+                        find_moved(*was_node, *tree->get(focus));
+                else
+                        m_move = Move::eNONE;
+                present_move();
                 present_name(focus, platform_label(*tree, *tree->get(focus != 0 ? focus : tree->root)).value_or(""));
 
                 /* GTK can't tell AT-SPI about the current item of a text
@@ -1577,6 +1585,124 @@ Host::present_name(uint32_t id,
         m_name->changed = 0;
         m_name->said = now();
         announce(name, false);
+}
+
+void
+Host::key_pressed(unsigned keyval,
+                  unsigned modifiers) noexcept
+{
+        m_key_time = now();
+        m_key_pending = true;
+
+        switch (keyval) {
+        /* Orca reads the line or character that these move to. With Ctrl, it
+         * takes some of them for something else. */
+        case GDK_KEY_Up: case GDK_KEY_KP_Up:
+        case GDK_KEY_Down: case GDK_KEY_KP_Down:
+        case GDK_KEY_Page_Up: case GDK_KEY_KP_Page_Up:
+        case GDK_KEY_Page_Down: case GDK_KEY_KP_Page_Down:
+                m_key_unknown = (modifiers & GDK_CONTROL_MASK) != 0;
+                break;
+        case GDK_KEY_Left: case GDK_KEY_KP_Left:
+        case GDK_KEY_Right: case GDK_KEY_KP_Right:
+        case GDK_KEY_Home: case GDK_KEY_KP_Home:
+        case GDK_KEY_End: case GDK_KEY_KP_End:
+        /* The caret can go back a character as this ends a mode. */
+        case GDK_KEY_Escape:
+                m_key_unknown = false;
+                break;
+        default:
+                m_key_unknown = true;
+                break;
+        }
+        if (!m_key_unknown)
+                m_move = Move::eNONE;
+
+        switch (keyval) {
+        case GDK_KEY_Return: case GDK_KEY_KP_Enter: case GDK_KEY_ISO_Enter:
+        case GDK_KEY_BackSpace:
+        case GDK_KEY_Delete: case GDK_KEY_KP_Delete:
+        case GDK_KEY_Tab: case GDK_KEY_KP_Tab: case GDK_KEY_ISO_Left_Tab:
+                m_key_edits = true;
+                break;
+        default:
+                m_key_edits = false;
+                break;
+        }
+}
+
+/* Orca reads the text at the caret after the arrow keys and their like, and
+ * says nothing after a letter, which it takes for typing. But in some programs
+ * letters move the caret, such as j and k. */
+void
+Host::find_moved(Node const& before,
+                 Node const& node)
+{
+        if (!before.is_text_field() || !node.is_text_field() || !before.sel || !node.sel)
+                return;
+        if (before.sel->anchor == node.sel->anchor && before.sel->focus == node.sel->focus &&
+            before.value == node.value)
+                return;
+        auto const waiting = std::exchange(m_move, Move::eNONE);
+
+        /* The first thing that a key does can take a while to get here over a
+         * slow connection. What comes long after that is the program's doing. */
+        auto const limit = std::exchange(m_key_pending, false) ? 5000 : 1000;
+        if (!m_key_unknown || now() - m_key_time > uint64_t(limit))
+                return;
+        /* Orca says what is selected by itself. */
+        if (!m_focused || node.is_protected || node.sel->anchor != node.sel->focus)
+                return;
+
+        /* A block cursor stands on the last character of what was selected. */
+        auto const old_caret = before.sel->focus - (before.sel->focus > before.sel->anchor ? 1 : 0);
+        auto const move = find_move(to_utf32(before.value.value_or("").c_str()), old_caret,
+                                    to_utf32(node.value.value_or("").c_str()), node.sel->focus);
+        /* A new line at the bottom looks like scrolling. */
+        if (move == Move::eNONE || (move == Move::eSCROLLED && m_key_edits))
+                return;
+
+        /* The first move is said at once. When more follow quickly, such as
+         * while j is held down, only the last one is, once the caret rests.
+         * Or a screen reader would go on with all the lines in between, long
+         * after the key was let go. */
+        auto const at = now();
+        m_move_due = waiting != Move::eNONE || at < m_moved + 250 ? at + 150 : at;
+        m_moved = at;
+        m_move = std::max(move, waiting);
+}
+
+void
+Host::present_move()
+{
+        if (m_move == Move::eNONE)
+                return;
+        if (!m_focused || !(m_focused->kind & KIND_TEXT)) {
+                m_move = Move::eNONE;
+                return;
+        }
+        if (now() < m_move_due)
+                return refresh_at(m_move_due);
+        auto const move = std::exchange(m_move, Move::eNONE);
+
+        auto start = 0u, end = 0u;
+        auto const bytes = node_get_contents_at(GTK_ACCESSIBLE_TEXT(m_focused), m_focused->caret,
+                                                move == Move::eCHARACTER ? GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER :
+                                                move == Move::eWORD ? GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD :
+                                                GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE,
+                                                &start, &end);
+        auto const text = std::string{static_cast<char const*>(g_bytes_get_data(bytes, nullptr))};
+        g_bytes_unref(bytes);
+
+        auto filled = false;
+        for (auto p = text.c_str(); *p && !filled; p = g_utf8_next_char(p))
+                filled = !g_unichar_isspace(g_utf8_get_char(p));
+        if (filled)
+                announce(text, false);
+        else if (move == Move::eCHARACTER && text == " ")
+                announce(_("space"), false);
+        else
+                announce(_("blank"), false);
 }
 
 /* Only the terminal in use gets to speak. It speaks through the node with the
