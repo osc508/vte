@@ -106,6 +106,10 @@ Applied apply_update(Tree const* old, std::string_view json);
  * piece of code without a caret is called what it says, after its label. */
 std::optional<std::string> name_with_code(Node const& node, std::optional<std::string> label);
 
+/* Whether a screen reader has to find the label in the text of a node too, and
+ * not only in its name. */
+bool label_is_text(Node const& node);
+
 /* The part of a text that changed: from @start, @removed characters went and
  * @inserted came. */
 struct Edit {

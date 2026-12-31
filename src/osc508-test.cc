@@ -22,6 +22,7 @@
 
 #include <cstdio>
 #include <fstream>
+#include <map>
 
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
@@ -198,6 +199,18 @@ check_code()
         /* Only code */
         expect(R"("role":"document","value":"make")", std::nullopt, std::nullopt);
         expect(R"("role":"textbox","value":"make")", "Install", "Install");
+
+        /* What's read by line in a document. The name of a button or a field isn't part of its text. */
+        for (auto const& [role, want] : std::map<std::string, bool>{
+                     {"heading", true}, {"image", true}, {"note", true}, {"paragraph", true}, {"rowheader", true},
+                     {"button", false}, {"code", false}, {"document", false}, {"textbox", false}}) {
+                auto node = Node{};
+                node.role = role;
+                if (label_is_text(node) != want) {
+                        fmt::println("FAIL text: {}", role);
+                        ++failed;
+                }
+        }
         return failed;
 }
 

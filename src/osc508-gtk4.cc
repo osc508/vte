@@ -589,14 +589,6 @@ platform_role(Node const& node)
         return it == map.end() ? GTK_ACCESSIBLE_ROLE_GROUP : it->second;
 }
 
-/* GTK gives a paragraph no name. Orca leaves out a row header's name if it has
- * just said what's around it, but it does read its text. */
-static bool
-label_is_text(Node const& node)
-{
-        return node.role == "paragraph" || node.role == "rowheader";
-}
-
 static unsigned
 platform_kind(Node const& node)
 {

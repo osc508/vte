@@ -88,6 +88,17 @@ name_with_code(Node const& node,
         return *label + ", " + *node.value;
 }
 
+/* GTK gives a paragraph no name. Orca leaves out a row header's name if it has
+ * just said what's around it, but it does read its text. It never reads the
+ * name of a note. When it goes through a document by line, it says that a
+ * heading, a note or an image without text is blank. */
+bool
+label_is_text(Node const& node)
+{
+        return node.role == "paragraph" || node.role == "rowheader" || node.role == "heading" || node.role == "note" ||
+                node.role == "image";
+}
+
 /* A number without a fraction, however it's written. */
 static std::optional<int64_t>
 integer(json const& v)
