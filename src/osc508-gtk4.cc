@@ -1026,12 +1026,18 @@ sets_text(Node const& node,
                 std::ranges::find(node.actions, "set_value") != node.actions.end();
 }
 
+/* Whether the value is text that one can move through. */
+static bool
+has_text(Node const& node)
+{
+        return node.is_text_field() || node.role == "document" || node.role == "code" || node.role == "log";
+}
+
 static unsigned
 platform_kind(Node const& node,
               Accepts accepts)
 {
-        auto const text = label_is_text(node) || node.is_text_field() || node.role == "document" || node.role == "code" ||
-                node.role == "log";
+        auto const text = label_is_text(node) || has_text(node);
         auto const secret = node.is_protected && platform_role(node) == GTK_ACCESSIBLE_ROLE_TEXT_BOX;
         auto const editable = !secret && sets_text(node, accepts);
         return (text ? KIND_TEXT : 0) | (node.num ? KIND_RANGE : 0) | (secret ? KIND_SECRET : 0) |
@@ -1040,14 +1046,16 @@ platform_kind(Node const& node,
 }
 
 static bool
-is_focusable(Node const& node)
+is_focusable(Node const& node,
+             bool has_focus)
 {
         static auto const roles = std::set<std::string, std::less<>>{
                 "button", "link", "checkbox", "switch", "radio", "option", "menuitem", "tab",
                 "menuitemcheckbox", "menuitemradio", "treeitem", "slider", "spinbutton", "gridcell",
         };
-        return !node.disabled &&
-                (!node.actions.empty() || node.is_text_field() || roles.contains(node.role));
+        /* A program can put the focus on anything, such as a list without items. */
+        return has_focus ||
+                (!node.disabled && (!node.actions.empty() || node.is_text_field() || roles.contains(node.role)));
 }
 
 /* How much text a name or description made from other nodes can have. Many
@@ -1102,7 +1110,12 @@ static std::optional<std::string>
 platform_label(Tree const& tree,
                Node const& node)
 {
-        return name_with_code(node, label_of(tree, node));
+        auto const label = name_with_code(node, label_of(tree, node));
+        /* Around everything is the program's own name (§11.1), so that it
+         * can't pass itself off as something else. */
+        if (node.id != tree.root || tree.name.empty())
+                return label;
+        return label && !label->empty() && *label != tree.name ? tree.name + ", " + *label : tree.name;
 }
 
 /* What a node adds to the description of one that it describes. */
@@ -1112,9 +1125,23 @@ describing_text(Node const& node)
         return (node.label ? node.label : node.value).value_or("");
 }
 
+/* The value, if there's no other place for it. AT-SPI has none for one that's
+ * neither a number nor text that one can move through, such as the choice in a
+ * closed select. */
+static std::string
+loose_value(Tree const& tree,
+            Node const& node)
+{
+        if (!node.value || node.num || node.is_protected || has_text(node) || label_is_text(node) ||
+            node.value == label_of(tree, node))
+                return {};
+        return *node.value;
+}
+
+/* What the program says about the node, without its value. */
 static std::optional<std::string>
-platform_description(Tree const& tree,
-                     Node const& node)
+own_description(Tree const& tree,
+                Node const& node)
 {
         if (node.description)
                 return node.description;
@@ -1124,6 +1151,17 @@ platform_description(Tree const& tree,
                         if (!append(text, describing_text(*other)))
                                 break;
         return text.empty() ? std::nullopt : std::optional{text};
+}
+
+static std::optional<std::string>
+platform_description(Tree const& tree,
+                     Node const& node)
+{
+        auto const own = own_description(tree, node);
+        auto const value = loose_value(tree, node);
+        if (value.empty())
+                return own;
+        return own && !own->empty() ? value + ", " + *own : value;
 }
 
 /* The texts to tell GTK a node is described by. Orca reads the loose text in a
@@ -1138,7 +1176,7 @@ describing_nodes(Tree const& tree,
 {
         auto ids = std::vector<uint32_t>{};
         auto all = std::string{};
-        if (node.description)
+        if (node.description || !loose_value(tree, node).empty())
                 return ids;
         for (auto const id : node.described_by) {
                 auto const other = tree.get(id);
@@ -1202,15 +1240,15 @@ release_nodes(std::vector<VteOsc508Node*> const& nodes)
 }
 
 static void
-node_set_described_by(VteOsc508Node* self,
-                      std::vector<VteOsc508Node*> const& nodes)
+node_set_related(VteOsc508Node* self,
+                 GtkAccessibleRelation relation,
+                 std::vector<VteOsc508Node*> const& nodes)
 {
         if (nodes.empty())
-                return gtk_accessible_reset_relation(GTK_ACCESSIBLE(self), GTK_ACCESSIBLE_RELATION_DESCRIBED_BY);
+                return gtk_accessible_reset_relation(GTK_ACCESSIBLE(self), relation);
         GList* list = nullptr;
         for (auto const node : nodes)
                 list = g_list_append(list, node);
-        auto relation = GTK_ACCESSIBLE_RELATION_DESCRIBED_BY;
         GValue value = G_VALUE_INIT;
         g_value_init(&value, GTK_ACCESSIBLE_LIST);
         g_value_take_boxed(&value, gtk_accessible_list_new_from_list(list));
@@ -1234,7 +1272,8 @@ node_update(VteOsc508Node* self,
             Tree const& tree,
             Node const& node,
             Accepts accepts,
-            std::string_view headers)
+            std::string_view headers,
+            bool has_focus)
 {
         auto const accessible = GTK_ACCESSIBLE(self);
         /* The terminal can have been hidden and shown again. */
@@ -1318,7 +1357,7 @@ node_update(VteOsc508Node* self,
         relation(GTK_ACCESSIBLE_RELATION_ROW_INDEX, node.row);
         relation(GTK_ACCESSIBLE_RELATION_COL_INDEX, node.col);
 
-        self->focusable = is_focusable(node);
+        self->focusable = is_focusable(node, has_focus);
 
         /* A label's or button's value isn't text one can move through. */
         auto const value = self->kind & KIND_TEXT ? node.value.value_or("") : std::string{};
@@ -1326,7 +1365,7 @@ node_update(VteOsc508Node* self,
         auto const text = label + (label.empty() || value.empty() ? "" : " ") + value;
         auto const text_changed = text != (self->text ? self->text : "");
         auto const old_caret = self->caret;
-        auto const is_text = node.is_text_field();
+        auto const has_caret = node.is_text_field() || node.sel;
         /* The value, which sel counts in, comes last in the text. */
         auto const length = unsigned(g_utf8_strlen(text.c_str(), -1));
         auto const value_length = uint32_t(g_utf8_strlen(value.c_str(), -1));
@@ -1338,10 +1377,10 @@ node_update(VteOsc508Node* self,
          * deleted by Backspace or added by Enter. */
         auto edit = vte::osc508::Edit{};
         if (text_changed) {
-                if (is_text)
+                if (has_caret)
                         edit = vte::osc508::find_edit(to_utf32(self->text ? self->text : ""), to_utf32(text.c_str()), caret);
                 /* GTK reads the text that goes while it's still there. */
-                if (edit.removed > 0)
+                if (edit.removed > 0 && self->kind & KIND_TEXT)
                         gtk_accessible_text_update_contents(GTK_ACCESSIBLE_TEXT(self),
                                                             GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_REMOVE,
                                                             edit.start, edit.start + edit.removed);
@@ -1349,12 +1388,12 @@ node_update(VteOsc508Node* self,
                 self->text = g_strdup(text.c_str());
                 self->length = length;
         }
-        self->has_caret = is_text || node.sel;
+        self->has_caret = has_caret;
         self->caret = caret;
         self->value_start = value_start;
         self->sel_start = std::min(anchor, caret);
         self->sel_end = std::max(anchor, caret);
-        if (is_text) {
+        if (has_caret && self->kind & KIND_TEXT) {
                 if (edit.inserted > 0)
                         gtk_accessible_text_update_contents(GTK_ACCESSIBLE_TEXT(self),
                                                             GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_INSERT,
@@ -1931,7 +1970,7 @@ Host::refresh()
                         if (id == leaving)
                                 leaving_described_by = std::move(nodes);
                         else
-                                node_set_described_by(m_nodes[id], nodes);
+                                node_set_related(m_nodes[id], GTK_ACCESSIBLE_RELATION_DESCRIBED_BY, nodes);
                 }
                 for (auto const& [id, object] : m_nodes) {
                         object->describes = describing.contains(id);
@@ -1952,12 +1991,19 @@ Host::refresh()
                          * what a screen reader then remembers. Before that it
                          * keeps the name until the node is shown. */
                         if (id != leaving)
-                                node_update(object, *tree, *tree->get(id), accepts, m_headers.text(id));
+                                node_update(object, *tree, *tree->get(id), accepts, m_headers.text(id), id == focus);
                         gtk_accessible_set_accessible_parent(GTK_ACCESSIBLE(object),
                                                              parent ? GTK_ACCESSIBLE(parent) : GTK_ACCESSIBLE(m_widget),
                                                              object->next && object->next->widget ?
                                                              GTK_ACCESSIBLE(object->next->widget) :
                                                              reinterpret_cast<GtkAccessible*>(object->next));
+                }
+                for (auto const id : ordered) {
+                        auto nodes = std::vector<VteOsc508Node*>{};
+                        for (auto const other : tree->get(id)->controls)
+                                if (shown.contains(other))
+                                        nodes.push_back(m_nodes[other]);
+                        node_set_related(m_nodes[id], GTK_ACCESSIBLE_RELATION_CONTROLS, nodes);
                 }
                 for (auto const id : ordered)
                         if (added.contains(id))
@@ -1965,15 +2011,15 @@ Host::refresh()
 
                 update_focus(focus);
                 if (leaving != 0) {
-                        node_set_described_by(m_nodes[leaving], leaving_described_by);
-                        node_update(m_nodes[leaving], *tree, *tree->get(leaving), accepts, {});
+                        node_set_related(m_nodes[leaving], GTK_ACCESSIBLE_RELATION_DESCRIBED_BY, leaving_described_by);
+                        node_update(m_nodes[leaving], *tree, *tree->get(leaving), accepts, {}, false);
                 }
                 if (was_node && was == focus)
                         find_moved(*was_node, *tree->get(focus));
                 else
                         m_move = Move::eNONE;
                 present_move();
-                present_name(focus, platform_label(*tree, *tree->get(focus != 0 ? focus : tree->root)).value_or(""));
+                present_name(*tree, *tree->get(focus));
 
                 /* GTK can't tell AT-SPI about the current item of a text
                  * field, so without this Orca says nothing as the user moves
@@ -2057,36 +2103,61 @@ Host::update_focus(std::optional<uint32_t> id)
 }
 
 /* When the focused node gets another name, the user has to hear it (§11.2).
- * Orca says so by itself, unless the name is much like the one before. */
+ * Orca says so by itself, unless the name is much like the one before or it's
+ * that of a combo box. If the description changed as well, which can have the
+ * value in it, Orca only says the name. It treats a description that changed by
+ * itself like a name. */
 void
-Host::present_name(uint32_t id,
-                   std::string const& name)
+Host::present_name(Tree const& tree,
+                   Node const& node)
 {
-        if (!m_name || m_name->id != id) {
-                m_name = Name{id, name, name, 0, 0};
+        auto const name = platform_label(tree, node).value_or("");
+        auto const description = platform_description(tree, node).value_or("");
+        if (!m_name || m_name->id != node.id) {
+                m_name = Name{node.id, name, name, description, description};
                 return;
         }
-        if (m_name->text != name) {
+        auto const at = now();
+        auto const described = std::exchange(m_name->description, description) != description;
+        auto const renamed = m_name->text != name;
+        if (renamed) {
                 m_name->text = name;
-                if (!orca_skips(m_name->heard, name)) {
+                m_name->name_due = node.role == "combobox" || orca_skips(m_name->heard, name);
+                if (!m_name->name_due) {
                         m_name->heard = name;
+                        m_name->noticed = description;
+                        m_name->description_due |= described;
+                } else if (described) {
+                        m_name->description_due = node.role == "combobox" || orca_skips(m_name->noticed, description);
+                }
+        } else if (described) {
+                m_name->description_due = orca_skips(m_name->noticed, description);
+        }
+        if (renamed || described) {
+                if (!m_name->description_due)
+                        m_name->noticed = description;
+                if (!m_name->name_due && !m_name->description_due) {
                         m_name->changed = 0;
-                        m_name->said = now();
+                        m_name->said = at;
                 } else if (m_name->changed == 0) {
-                        m_name->changed = now();
+                        m_name->changed = at;
                 }
         }
-        if (m_name->changed == 0 || name.empty())
+        if (m_name->changed == 0)
                 return;
         /* A moment for it to settle. A name that keeps changing while the user
          * does nothing is only said now and then. */
         auto const gap = m_key_time > m_name->said ? 500 : 5000;
         auto const due = std::max(m_name->changed + 150, m_name->said != 0 ? m_name->said + gap : 0);
-        if (now() < due)
+        if (at < due)
                 return refresh_at(due);
+        auto text = std::exchange(m_name->name_due, false) ? name : std::string{};
+        if (std::exchange(m_name->description_due, false) && !description.empty())
+                text += (text.empty() ? "" : ", ") + description;
         m_name->changed = 0;
-        m_name->said = now();
-        announce(name, false);
+        m_name->said = at;
+        if (!text.empty())
+                announce(text, false);
 }
 
 void
@@ -2140,7 +2211,7 @@ void
 Host::find_moved(Node const& before,
                  Node const& node)
 {
-        if (!before.is_text_field() || !node.is_text_field() || !before.sel || !node.sel)
+        if (!has_text(before) || !has_text(node) || !before.sel || !node.sel)
                 return;
         if (before.sel->anchor == node.sel->anchor && before.sel->focus == node.sel->focus &&
             before.value == node.value)

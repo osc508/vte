@@ -78,8 +78,12 @@ private:
                 uint32_t id;
                 std::string text;
                 std::string heard; /* the last one Orca took notice of */
-                uint64_t changed; /* 0 if there's nothing left to say */
-                uint64_t said;
+                std::string description;
+                std::string noticed; /* the same of the descriptions */
+                bool name_due{false};
+                bool description_due{false};
+                uint64_t changed{0}; /* 0 if there's nothing left to say */
+                uint64_t said{0};
         };
 
         static uint64_t now() noexcept { return g_get_monotonic_time() / 1000; }
@@ -92,7 +96,7 @@ private:
         void release_text();
         void drop_nodes();
         void update_focus(std::optional<uint32_t> id);
-        void present_name(uint32_t id, std::string const& name);
+        void present_name(Tree const& tree, Node const& node);
         void find_moved(Node const& before, Node const& node);
         void present_move();
         void announce(std::string const& text, bool assertive);
