@@ -103,6 +103,7 @@ private:
         unsigned m_refresh_source{0};
         unsigned m_later_source{0};
         unsigned m_hold_source{0};
+        unsigned m_release_source{0};
         /* Until when the text waits for a first tree */
         uint64_t m_held_until{0};
         /* The node that had the focus and went, until when */

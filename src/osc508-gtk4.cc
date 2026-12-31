@@ -1440,6 +1440,7 @@ Host::~Host()
         g_clear_handle_id(&m_refresh_source, g_source_remove);
         g_clear_handle_id(&m_later_source, g_source_remove);
         g_clear_handle_id(&m_hold_source, g_source_remove);
+        g_clear_handle_id(&m_release_source, g_source_remove);
         drop_nodes();
 }
 
@@ -1601,6 +1602,16 @@ Host::after()
                 m_terminal->send_child(replies);
         if (m_session.tree() != m_shown_tree || m_session.has_announcements())
                 queue_refresh();
+        if (auto const due = m_session.announcement_due(); due && m_release_source == 0) {
+                auto const at = now();
+                m_release_source = g_timeout_add(*due > at ? *due - at : 0, [](void* data) -> gboolean {
+                        auto const host = static_cast<Host*>(data);
+                        host->m_release_source = 0;
+                        host->m_session.release_announcements(now());
+                        host->after();
+                        return G_SOURCE_REMOVE;
+                }, this);
+        }
 }
 
 /* Programs can update far more often than anyone can listen, so the tree is

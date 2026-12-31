@@ -661,6 +661,53 @@ check_states()
         return failed;
 }
 
+/* Too many announcements at once (§12.7) */
+static int
+check_announcements()
+{
+        auto failed = 0;
+        auto session = Session{};
+        session.enable(false, 0, Key{{1, 2, 3}});
+        auto const say = [&](std::string const& text, char const* priority, uint64_t now) {
+                auto const message = json{{"text", text}, {"priority", priority}}.dump();
+                auto encoded = std::string(simdutf::base64_length_from_binary(message.size()), '\0');
+                simdutf::binary_to_base64(message.data(), message.size(), encoded.data());
+                session.sequence("t=announce:k=1.2.3;" + encoded, 100, now);
+        };
+        auto const expect = [&](std::vector<std::string> const& want, char const* what) {
+                auto got = std::vector<std::string>{};
+                for (auto const& announcement : session.take_announcements())
+                        got.push_back(announcement.text);
+                if (got != want) {
+                        fmt::println("FAIL announcements: {}", what);
+                        ++failed;
+                }
+        };
+        for (auto const text : {"1", "2", "3", "4"}) {
+                say(text, "polite", 5000);
+                expect({text}, "each of the first four at once");
+        }
+        say("5", "polite", 5100);
+        say("disk full", "assertive", 5200);
+        say("6", "polite", 5300);
+        session.release_announcements(5999);
+        expect({}, "the rest wait until the second is over");
+        if (session.announcement_due() != 6000)
+                expect({"6000"}, "when they're due");
+        session.release_announcements(6000);
+        expect({"disk full", "6"}, "the last of each kind, the assertive one first");
+        if (session.announcement_due())
+                expect({""}, "nothing more is due");
+
+        for (auto const text : {"a", "b", "c"})
+                say(text, "polite", 6100);
+        expect({"a", "b"}, "those that waited count");
+        for (auto const text : {"d", "e"})
+                say(text, "polite", 7500);
+        expect({"c", "d", "e"}, "what waited comes before what's new");
+        return failed;
+}
+
 int
 main(int argc, char* argv[])
 {
@@ -668,7 +715,7 @@ main(int argc, char* argv[])
                 return 2;
         auto updates = std::ifstream{argv[1]}, messages = std::ifstream{argv[2]};
         auto const u = json::parse(updates), m = json::parse(messages);
-        auto const failed = check_updates(u) + check_messages(m) + check_names() + check_states() + check_keys() + check_actions() + check_edits() + check_moves() + check_headers();
+        auto const failed = check_updates(u) + check_messages(m) + check_names() + check_states() + check_keys() + check_actions() + check_edits() + check_moves() + check_headers() + check_announcements();
         fmt::println("{} updates, {} messages, {} failed", u.size(), m.size(), failed);
         return failed ? 1 : 0;
 }

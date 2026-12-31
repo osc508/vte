@@ -574,6 +574,7 @@ Session::end() noexcept
         m_bad_trees = 0;
         m_replies.clear();
         m_announcements.clear();
+        m_held_announcements = {};
 }
 
 int
@@ -887,17 +888,47 @@ Session::announce(std::string_view str,
         if (!said)
                 return;
 
+        /* What was held back came first. */
+        release_announcements(now);
+        auto announcement = Announcement{std::move(*said), field(message, "priority") == "assertive"};
+        if (count_announcement(now))
+                m_announcements.push_back(std::move(announcement));
+        else
+                m_held_announcements[announcement.assertive] = std::move(announcement);
+}
+
+/* Whether another announcement can be given now. If so, it counts. */
+bool
+Session::count_announcement(uint64_t now) noexcept
+{
         if (now - m_announce_start >= 1000) {
                 m_announce_start = now;
                 m_announce_count = 0;
         }
-        auto announcement = Announcement{std::move(*said), field(message, "priority") == "assertive"};
-        if (m_announce_count < k_announcements_per_second) {
-                ++m_announce_count;
-                m_announcements.push_back(std::move(announcement));
-        } else if (!m_announcements.empty()) {
-                /* Too many, so the latest replaces the last one waiting. */
-                m_announcements.back() = std::move(announcement);
+        if (m_announce_count >= k_announcements_per_second)
+                return false;
+        ++m_announce_count;
+        return true;
+}
+
+std::optional<uint64_t>
+Session::announcement_due() const noexcept
+{
+        if (!m_held_announcements[0] && !m_held_announcements[1])
+                return std::nullopt;
+        return m_announce_start + 1000;
+}
+
+void
+Session::release_announcements(uint64_t now)
+{
+        if (auto const due = announcement_due(); !due || now < *due)
+                return;
+        for (auto const assertive : {true, false}) {
+                if (auto announcement = std::exchange(m_held_announcements[assertive], std::nullopt)) {
+                        count_announcement(now);
+                        m_announcements.push_back(std::move(*announcement));
+                }
         }
 }
 
