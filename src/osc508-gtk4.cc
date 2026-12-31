@@ -1587,6 +1587,14 @@ Host::end()
                 release_text();
 }
 
+/* The nodes are somewhere else in the terminal now. */
+void
+Host::scrolled()
+{
+        if (m_root)
+                queue_refresh();
+}
+
 void
 Host::focus_changed()
 {

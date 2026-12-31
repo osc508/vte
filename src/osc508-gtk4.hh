@@ -55,6 +55,7 @@ public:
         void screen_changed(bool alternate_screen);
         void end();
         void focus_changed();
+        void scrolled();
         void key_pressed(unsigned keyval, unsigned modifiers) noexcept;
         /* An input method can give text without a key that the terminal sees. */
         void text_committed() noexcept { key_pressed(0, 0); }

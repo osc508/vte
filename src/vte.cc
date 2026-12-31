@@ -1971,6 +1971,8 @@ Terminal::queue_adjustment_value_changed(double v, bool force)
         invalidate_all();
         match_contents_clear();
         emit_text_scrolled(dy);
+        if (m_osc508)
+                m_osc508->scrolled();
         queue_contents_changed();
 }
 
@@ -8456,6 +8458,8 @@ Terminal::set_scroll_value(double value)
                 invalidate_all();
                 match_contents_clear();
                 emit_text_scrolled(dy);
+                if (m_osc508)
+                        m_osc508->scrolled();
                 queue_contents_changed();
         } else {
                 _vte_debug_print(vte::debug::category::ADJ, "Not scrolling");
