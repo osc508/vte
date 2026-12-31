@@ -42,7 +42,7 @@ to_json(Node const& n)
         auto j = json{{"id", n.id}, {"role", n.role}, {"children", n.children},
                       {"labelled_by", n.labelled_by}, {"described_by", n.described_by},
                       {"controls", n.controls}, {"actions", n.actions},
-                      {"busy", n.busy}, {"disabled", n.disabled}, {"hidden", n.hidden},
+                      {"busy", n.busy}, {"disabled", n.disabled},
                       {"required", n.required}, {"invalid", n.invalid},
                       {"protected", n.is_protected}, {"secret", n.is_protected}, {"multiline", n.multiline},
                       {"multiselectable", n.multiselectable}, {"readonly", n.readonly}};
@@ -556,13 +556,12 @@ check_headers()
         window("501", "Bo Dahl");
         expect(22, "Bo Dahl", "another row in the same nodes");
 
-        /* Places that are given, groups, several headers, and one that's hidden. */
+        /* Places that are given, groups, and several headers. */
         news.reset();
         show(R"({"id":1,"role":"table","children":[2,3]},
                 {"id":2,"role":"rowgroup","children":[10,20]},{"id":3,"role":"rowgroup","children":[30]},
                 {"id":10,"role":"row","children":[11]},{"id":11,"role":"columnheader","col":4,"label":"2026"},
-                {"id":20,"role":"row","children":[21,22]},{"id":21,"role":"columnheader","col":4,"children":[23]},{"id":23,"role":"text","value":"May"},
-                {"id":22,"role":"columnheader","col":4,"label":"Secret","hidden":true},
+                {"id":20,"role":"row","children":[21]},{"id":21,"role":"columnheader","col":4,"children":[23]},{"id":23,"role":"text","value":"May"},
                 {"id":30,"role":"row","row":70,"children":[31,32,33]},{"id":31,"role":"cell","col":4,"label":"a"},{"id":32,"role":"cell","label":"b"},
                 {"id":33,"role":"cell","children":[40]},{"id":40,"role":"table","children":[41]},{"id":41,"role":"row","children":[42]},{"id":42,"role":"cell","label":"c"})");
         expect(31, "2026, May", "two header rows");

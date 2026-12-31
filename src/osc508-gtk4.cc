@@ -1709,7 +1709,7 @@ Host::refresh()
         /* Kept until the end, so that the old node is. */
         auto const was_tree = std::exchange(m_shown_tree, tree);
 
-        /* The nodes that are shown: reachable, and not hidden. */
+        /* The nodes that are shown: all that the root leads to. */
         auto shown = std::set<uint32_t>{};
         auto parents = std::map<uint32_t, uint32_t>{};
         if (tree) {
@@ -1717,8 +1717,6 @@ Host::refresh()
                 while (!todo.empty()) {
                         auto const& node = *tree->get(todo.back());
                         todo.pop_back();
-                        if (node.hidden)
-                                continue;
                         shown.insert(node.id);
                         todo.insert(todo.end(), node.children.begin(), node.children.end());
                 }
@@ -1881,14 +1879,10 @@ Host::refresh()
                                 if (shown.contains(child))
                                         ordered.push_back(child);
                 /* The focus is the focused node, or the item that a list
-                 * which keeps the focus says is current. If it's hidden, it's
-                 * the nearest node around it that isn't (§7.10, §11.2). */
+                 * which keeps the focus says is current (§7.10, §11.2). */
                 auto focus = tree->focus;
-                auto const usable = shown.contains(focus);
-                while (focus != 0 && !shown.contains(focus))
-                        focus = parents[focus];
-                auto const& focused = *tree->get(focus != 0 ? focus : tree->root);
-                auto const active = usable && focused.active && shown.contains(*focused.active) ?
+                auto const& focused = *tree->get(focus);
+                auto const active = focused.active && shown.contains(*focused.active) ?
                         focused.active : std::nullopt;
                 if (active && !focused.is_text_field())
                         focus = *active;

@@ -102,7 +102,7 @@ private:
         {
                 for (auto const id : node.children) {
                         auto const child = tree.get(id);
-                        if (!child || child->hidden)
+                        if (!child)
                                 continue;
                         if (child->role == "row")
                                 add_row(tree, *child);
@@ -137,7 +137,7 @@ private:
         {
                 for (auto const id : node.children) {
                         auto const child = tree.get(id);
-                        if (!child || child->hidden)
+                        if (!child)
                                 continue;
                         if (is_cell(child->role))
                                 found.push_back(child);
@@ -253,7 +253,7 @@ private:
                         text = node.value.value_or("");
                 if (text.empty())
                         for (auto const child : node.children)
-                                if (auto const inside = tree.get(child); inside && !inside->hidden)
+                                if (tree.get(child))
                                         add(text, text_of(tree, child));
                 return text;
         }
