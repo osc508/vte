@@ -1312,7 +1312,7 @@ node_update(VteOsc508Node* self,
                         gtk_accessible_reset_relation(accessible, r);
         };
         relation(GTK_ACCESSIBLE_RELATION_POS_IN_SET, node.pos);
-        relation(GTK_ACCESSIBLE_RELATION_SET_SIZE, node.size);
+        relation(GTK_ACCESSIBLE_RELATION_SET_SIZE, set_size(tree, node));
         relation(GTK_ACCESSIBLE_RELATION_ROW_COUNT, node.rows);
         relation(GTK_ACCESSIBLE_RELATION_COL_COUNT, node.cols);
         relation(GTK_ACCESSIBLE_RELATION_ROW_INDEX, node.row);

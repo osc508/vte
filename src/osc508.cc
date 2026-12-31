@@ -107,6 +107,43 @@ label_is_text(Node const& node)
                 node.role == "image";
 }
 
+/* The items of a list, and the largest size that they say it has. An item can
+ * be in a group, but what's in an item is something else's. */
+static void
+count_items(Tree const& tree,
+            Node const& node,
+            std::string_view item,
+            uint32_t& count,
+            uint32_t& size)
+{
+        for (auto const id : node.children) {
+                auto const child = tree.get(id);
+                if (!child)
+                        continue;
+                if (child->role == item) {
+                        ++count;
+                        size = std::max(size, child->size.value_or(0));
+                } else if (child->role == "group" || child->role == "generic") {
+                        count_items(tree, *child, item, count, size);
+                }
+        }
+}
+
+/* Orca takes the size of a list without one from what's around the list. For a
+ * list in the second of three items that's 3, however many are in it. Chromium
+ * gives a list its size too. The items can say that there are more than the
+ * program sent (§7.7). */
+std::optional<uint32_t>
+set_size(Tree const& tree,
+         Node const& node)
+{
+        if (node.size || (node.role != "list" && node.role != "listbox"))
+                return node.size;
+        auto count = uint32_t{0}, size = uint32_t{0};
+        count_items(tree, node, node.role == "list" ? "listitem"sv : "option"sv, count, size);
+        return std::max(count, size);
+}
+
 /* A number without a fraction, however it's written. */
 static std::optional<int64_t>
 integer(json const& v)

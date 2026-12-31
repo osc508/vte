@@ -114,6 +114,10 @@ std::optional<std::string> name_with_code(Node const& node, std::optional<std::s
  * not only in its name. */
 bool label_is_text(Node const& node);
 
+/* How many items there are in the set that a node is part of, or for a list, in
+ * the list: what the program says, or else what's in it. */
+std::optional<uint32_t> set_size(Tree const& tree, Node const& node);
+
 /* The part of a text that changed: from @start, @removed characters went and
  * @inserted came. */
 struct Edit {

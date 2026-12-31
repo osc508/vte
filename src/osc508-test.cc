@@ -216,6 +216,57 @@ check_code()
         return failed;
 }
 
+/* A list has a size of its own, also when it's in an item of another one. */
+static int
+check_set_size()
+{
+        auto failed = 0;
+        auto const update = R"({"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[
+                {"id":1,"role":"group","children":[2,20,30,40,50]},
+                {"id":2,"role":"list","children":[3,4,5]},
+                {"id":3,"role":"listitem","pos":1,"size":3},
+                {"id":4,"role":"listitem","pos":2,"size":3,"children":[6,7,14]},
+                {"id":5,"role":"listitem","pos":3,"size":3,"children":[10]},
+                {"id":6,"role":"text","label":"Sync is faster"},
+                {"id":7,"role":"list","children":[8,9]},
+                {"id":8,"role":"listitem"},
+                {"id":9,"role":"listitem"},
+                {"id":10,"role":"list","size":9,"children":[11]},
+                {"id":11,"role":"listitem"},
+                {"id":14,"role":"list"},
+                {"id":20,"role":"listbox","children":[21,22]},
+                {"id":21,"role":"option","pos":5,"size":400},
+                {"id":22,"role":"option","pos":6,"size":400},
+                {"id":30,"role":"listbox","children":[31,32]},
+                {"id":31,"role":"group","children":[33,34]},
+                {"id":32,"role":"group","children":[35]},
+                {"id":33,"role":"option","size":2},
+                {"id":34,"role":"option","size":2},
+                {"id":35,"role":"option"},
+                {"id":40,"role":"menu","children":[41]},
+                {"id":41,"role":"menuitem"},
+                {"id":50,"role":"tree","children":[51]},
+                {"id":51,"role":"treeitem"}]})";
+        auto const r = apply_update(nullptr, update);
+        if (!r.tree) {
+                fmt::println("FAIL set size: no tree");
+                return 1;
+        }
+        for (auto const& [id, want] : std::map<uint32_t, std::optional<uint32_t>>{
+                     {2, 3}, {4, 3}, {7, 2}, {8, std::nullopt},
+                     {10, 9}, /* the program's own */
+                     {14, 0}, /* or it would get the size of what's around it */
+                     {20, 400}, /* more than the program sent */
+                     {30, 3}, /* in all of its groups */
+                     {40, std::nullopt}, {50, std::nullopt}}) {
+                if (auto const got = set_size(*r.tree, *r.tree->get(id)); got != want) {
+                        fmt::println("FAIL set size: {} (got {})", id, got ? int64_t(*got) : -1);
+                        ++failed;
+                }
+        }
+        return failed;
+}
+
 /* Three fields have new names since draft 0.3.22, and the old ones still work. */
 static int
 check_names()
@@ -240,7 +291,7 @@ check_names()
         expect(R"("secret":"no")", hidden);
         expect(R"("secret":true,"protected":false)", hidden);
         expect(R"("secret":false,"protected":true)", hidden);
-        return failed + check_code();
+        return failed + check_code() + check_set_size();
 }
 
 /* Each session has a key of its own, which the program is told with the
