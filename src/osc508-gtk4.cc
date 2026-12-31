@@ -1277,6 +1277,8 @@ node_update(VteOsc508Node* self,
         property(GTK_ACCESSIBLE_PROPERTY_MULTI_SELECTABLE, flag(node.multiselectable));
         property(GTK_ACCESSIBLE_PROPERTY_READ_ONLY, flag(node.readonly));
         property(GTK_ACCESSIBLE_PROPERTY_REQUIRED, flag(node.required));
+        /* GTK has no way to say what kind it opens. */
+        property(GTK_ACCESSIBLE_PROPERTY_HAS_POPUP, flag(node.has_popup.has_value()));
         property(GTK_ACCESSIBLE_PROPERTY_LEVEL, clamped(node.level));
         property(GTK_ACCESSIBLE_PROPERTY_VALUE_NOW, node.num);
         property(GTK_ACCESSIBLE_PROPERTY_VALUE_MIN, node.min);
@@ -1703,6 +1705,7 @@ Host::refresh()
         auto const was = m_focused ? m_focused->id : 0;
         auto const was_node = was != 0 && m_shown_tree ? m_shown_tree->get(was) : nullptr;
         auto const was_checked = was_node ? was_node->checked : std::nullopt;
+        auto const was_expanded = was_node ? was_node->expanded : std::nullopt;
         /* Kept until the end, so that the old node is. */
         auto const was_tree = std::exchange(m_shown_tree, tree);
 
@@ -1974,13 +1977,18 @@ Host::refresh()
                         m_active_said.reset();
                 }
 
-                /* Ticking an item often changes a count too. A screen reader
-                 * says the count first, unless it comes a little later. */
-                if (was != 0 && was == focus && tree->get(focus)->checked != was_checked)
+                /* Ticking an item often changes a count too, and opening
+                 * something a status. A screen reader says those first, unless
+                 * they come a little later. */
+                if (was != 0 && was == focus &&
+                    (tree->get(focus)->checked != was_checked || tree->get(focus)->expanded != was_expanded))
                         m_quiet_until = now() + 150;
 
                 /* Live regions. What's there when a program appears isn't
-                 * news, unless it's an alert. */
+                 * news. When the focus moves too, Orca has to read that first
+                 * (§7.4), but it says what's assertive before anything else.
+                 * What's polite waits its turn. */
+                auto const moved = was != 0 && was != focus;
                 auto live = std::map<uint32_t, LiveText>{};
                 for (auto const id : shown) {
                         auto const& node = *tree->get(id);
@@ -1993,8 +2001,7 @@ Host::refresh()
                         auto const old = m_live.find(id);
                         if (old != m_live.end())
                                 text.time = old->second.time;
-                        auto const news = old != m_live.end() ? old->second.text != text.text :
-                                !first || assertive;
+                        auto const news = old != m_live.end() ? old->second.text != text.text : !first;
                         if (!news || text.text.empty())
                                 continue;
                         /* No more than a few times a second (§12.7), and then
@@ -2009,7 +2016,7 @@ Host::refresh()
                                 continue;
                         }
                         text.time = now();
-                        announce(text.text, assertive);
+                        announce(text.text, assertive && !moved);
                 }
                 m_live = std::move(live);
         }

@@ -54,6 +54,8 @@ to_json(Node const& n)
         put("pos", n.pos); put("size", n.size); put("level", n.level);
         put("rows", n.rows); put("cols", n.cols); put("row", n.row); put("col", n.col);
         put("active", n.active); put("active_descendant", n.active); put("bounds", n.bounds);
+        if (n.has_popup)
+                j["has_popup"] = std::array{"menu", "listbox", "tree", "grid", "dialog"}[size_t(*n.has_popup)];
         if (n.checked)
                 j["checked"] = *n.checked == Checked::eMIXED ? json("mixed") : json(*n.checked == Checked::eTRUE);
         if (n.live)
@@ -585,6 +587,30 @@ check_headers()
         return failed;
 }
 
+/* What an element opens (§7.3), and which ones can be partly checked. */
+static int
+check_states()
+{
+        auto failed = 0;
+        auto const expect = [&](std::string const& fields, json const& want) {
+                auto const update = R"({"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[{"id":1,)" + fields + "}]}";
+                auto const r = apply_update(nullptr, update);
+                if (!r.tree || !matches(want, to_json(*r.tree->nodes.at(1)))) {
+                        fmt::println("FAIL states: {}", fields);
+                        ++failed;
+                }
+        };
+        for (auto const popup : {"menu", "listbox", "tree", "grid", "dialog"})
+                expect(R"("role":"button","has_popup":")" + std::string{popup} + '"', {{"has_popup", popup}});
+        for (auto const wrong : {"true", "false", "null", R"("true")", R"("tooltip")", R"(["menu"])"})
+                expect(R"("role":"button","has_popup":)" + std::string{wrong}, {{"has_popup", nullptr}});
+        for (auto const role : {"radio", "menuitemradio", "switch"})
+                expect(R"("checked":"mixed","role":")" + std::string{role} + '"', {{"checked", false}});
+        for (auto const role : {"checkbox", "menuitemcheckbox", "option", "treeitem"})
+                expect(R"("checked":"mixed","role":")" + std::string{role} + '"', {{"checked", "mixed"}});
+        return failed;
+}
+
 int
 main(int argc, char* argv[])
 {
@@ -592,7 +618,7 @@ main(int argc, char* argv[])
                 return 2;
         auto updates = std::ifstream{argv[1]}, messages = std::ifstream{argv[2]};
         auto const u = json::parse(updates), m = json::parse(messages);
-        auto const failed = check_updates(u) + check_messages(m) + check_names() + check_keys() + check_actions() + check_edits() + check_moves() + check_headers();
+        auto const failed = check_updates(u) + check_messages(m) + check_names() + check_states() + check_keys() + check_actions() + check_edits() + check_moves() + check_headers();
         fmt::println("{} updates, {} messages, {} failed", u.size(), m.size(), failed);
         return failed ? 1 : 0;
 }
