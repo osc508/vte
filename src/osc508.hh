@@ -102,6 +102,10 @@ struct Applied {
 /* The tree after an update, given the one before it, or nullptr. */
 Applied apply_update(Tree const* old, std::string_view json);
 
+/* What a node is called, given the @label that it or others have for it. A
+ * piece of code without a caret is called what it says, after its label. */
+std::optional<std::string> name_with_code(Node const& node, std::optional<std::string> label);
+
 /* The part of a text that changed: from @start, @removed characters went and
  * @inserted came. */
 struct Edit {

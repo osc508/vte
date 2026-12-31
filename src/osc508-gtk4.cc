@@ -640,9 +640,10 @@ append(std::string& all,
         return end == part.size();
 }
 
+/* The label of a node, or of the nodes that label it. */
 static std::optional<std::string>
-platform_label(Tree const& tree,
-               Node const& node)
+label_of(Tree const& tree,
+         Node const& node)
 {
         if (node.label)
                 return node.label;
@@ -660,6 +661,15 @@ platform_label(Tree const& tree,
         if (node.role == "text" || node.role == "option" || node.liveness() != Live::eOFF)
                 return node.value;
         return std::nullopt;
+}
+
+/* GTK has no role for code, so it's a group. Orca reads the name of a group
+ * that gets the focus, and not its text. */
+static std::optional<std::string>
+platform_label(Tree const& tree,
+               Node const& node)
+{
+        return name_with_code(node, label_of(tree, node));
 }
 
 /* What a node adds to the description of one that it describes. */

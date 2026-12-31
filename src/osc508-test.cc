@@ -169,6 +169,38 @@ check_messages(json const& cases)
         return failed;
 }
 
+/* Code is called what it says, unless there's a caret to read it with. */
+static int
+check_code()
+{
+        auto failed = 0;
+        using Text = std::optional<std::string>;
+        auto const expect = [&](std::string const& fields, Text const& label, Text const& want) {
+                auto const update = R"({"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[{"id":1,)" + fields + "}]}";
+                auto const r = apply_update(nullptr, update);
+                if (!r.tree || name_with_code(*r.tree->nodes.at(1), label) != want) {
+                        fmt::println("FAIL code: {}", fields);
+                        ++failed;
+                }
+        };
+        auto const code = std::string{R"("role":"code","value":"make\nmake install")"};
+        expect(code, std::nullopt, "make\nmake install");
+        expect(code, "", "make\nmake install");
+        /* Neither the label nor the code gets lost. */
+        expect(code, "Install", "Install, make\nmake install");
+        /* Nor is it said twice. */
+        expect(code, "make\nmake install", "make\nmake install");
+        expect(code + R"(,"selection":{"anchor":0,"focus":0})", std::nullopt, std::nullopt);
+        expect(code + R"(,"selection":{"anchor":0,"focus":0})", "Install", "Install");
+        expect(R"("role":"code","value":"")", "Install", "Install");
+        expect(R"("role":"code")", std::nullopt, std::nullopt);
+        expect(code + R"(,"secret":true)", std::nullopt, std::nullopt);
+        /* Only code */
+        expect(R"("role":"document","value":"make")", std::nullopt, std::nullopt);
+        expect(R"("role":"textbox","value":"make")", "Install", "Install");
+        return failed;
+}
+
 /* Three fields have new names since draft 0.3.22, and the old ones still work. */
 static int
 check_names()
@@ -193,7 +225,7 @@ check_names()
         expect(R"("secret":"no")", hidden);
         expect(R"("secret":true,"protected":false)", hidden);
         expect(R"("secret":false,"protected":true)", hidden);
-        return failed;
+        return failed + check_code();
 }
 
 /* Each session has a key of its own, which the program is told with the

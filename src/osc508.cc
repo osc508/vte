@@ -75,6 +75,19 @@ Node::liveness() const noexcept
                 role == "status" ? Live::ePOLITE : Live::eOFF;
 }
 
+std::optional<std::string>
+name_with_code(Node const& node,
+               std::optional<std::string> label)
+{
+        /* With a caret, a screen reader reads the line that it's on. */
+        if (node.role != "code" || node.sel || !node.value || node.value->empty())
+                return label;
+        /* The label can be the same text, such as that of a live region. */
+        if (!label || label->empty() || *label == *node.value)
+                return node.value;
+        return *label + ", " + *node.value;
+}
+
 /* A number without a fraction, however it's written. */
 static std::optional<int64_t>
 integer(json const& v)
