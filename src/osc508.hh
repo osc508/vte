@@ -38,6 +38,7 @@ namespace vte::osc508 {
 enum class Live { eOFF, ePOLITE, eASSERTIVE };
 enum class Checked { eFALSE, eTRUE, eMIXED };
 enum class HasPopup { eMENU, eLISTBOX, eTREE, eGRID, eDIALOG };
+enum class Orientation { eHORIZONTAL, eVERTICAL };
 
 struct Selection {
         uint32_t anchor;
@@ -60,6 +61,7 @@ struct Node {
         std::optional<bool> selected, expanded, pressed;
         std::optional<Checked> checked;
         std::optional<HasPopup> has_popup;
+        std::optional<Orientation> orientation;
         bool busy{false}, disabled{false}, required{false},
                 invalid{false}, is_protected{false}, multiline{false},
                 multiselectable{false}, readonly{false};

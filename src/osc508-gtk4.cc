@@ -1318,6 +1318,13 @@ node_update(VteOsc508Node* self,
         property(GTK_ACCESSIBLE_PROPERTY_REQUIRED, flag(node.required));
         /* GTK has no way to say what kind it opens. */
         property(GTK_ACCESSIBLE_PROPERTY_HAS_POPUP, flag(node.has_popup.has_value()));
+        /* Only if the program says it. Orca says "horizontal slider" for one that is,
+         * and the usual way isn't worth a word. */
+        property(GTK_ACCESSIBLE_PROPERTY_ORIENTATION,
+                 node.orientation ?
+                 std::optional<int>{*node.orientation == vte::osc508::Orientation::eVERTICAL ?
+                                    GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL} :
+                 std::nullopt);
         property(GTK_ACCESSIBLE_PROPERTY_LEVEL, clamped(node.level));
         property(GTK_ACCESSIBLE_PROPERTY_VALUE_NOW, node.num);
         property(GTK_ACCESSIBLE_PROPERTY_VALUE_MIN, node.min);
