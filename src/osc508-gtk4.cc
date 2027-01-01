@@ -1153,12 +1153,26 @@ own_description(Tree const& tree,
         return text.empty() ? std::nullopt : std::optional{text};
 }
 
+/* The text of a combo box that one can type in. Orca takes the name of a combo
+ * box for its value if it has one, and so never says the text. */
+static std::string
+combo_box_text(Tree const& tree,
+               Node const& node)
+{
+        if (node.role != "combobox" || !node.is_text_field() || node.is_protected || node.num ||
+            label_of(tree, node).value_or("").empty() || node.value == label_of(tree, node))
+                return {};
+        return node.value.value_or("");
+}
+
+/* With the text from above, if it has to be in there. */
 static std::optional<std::string>
 platform_description(Tree const& tree,
-                     Node const& node)
+                     Node const& node,
+                     std::string const& text = {})
 {
         auto const own = own_description(tree, node);
-        auto const value = loose_value(tree, node);
+        auto const value = text.empty() ? loose_value(tree, node) : text;
         if (value.empty())
                 return own;
         return own && !own->empty() ? value + ", " + *own : value;
@@ -1172,11 +1186,12 @@ platform_description(Tree const& tree,
 static std::vector<uint32_t>
 describing_nodes(Tree const& tree,
                  std::set<uint32_t> const& shown,
-                 Node const& node)
+                 Node const& node,
+                 std::string const& text)
 {
         auto ids = std::vector<uint32_t>{};
         auto all = std::string{};
-        if (node.description || !loose_value(tree, node).empty())
+        if (node.description || !text.empty() || !loose_value(tree, node).empty())
                 return ids;
         for (auto const id : node.described_by) {
                 auto const other = tree.get(id);
@@ -1273,6 +1288,7 @@ node_update(VteOsc508Node* self,
             Node const& node,
             Accepts accepts,
             std::string_view headers,
+            std::string const& entered,
             bool has_focus)
 {
         auto const accessible = GTK_ACCESSIBLE(self);
@@ -1306,7 +1322,7 @@ node_update(VteOsc508Node* self,
          *
          * GTK has no way to tell AT-SPI which headers a table cell has, so
          * those that are news come before what the program says about it. */
-        auto description = self->describes ? describing_text(node) : platform_description(tree, node);
+        auto description = self->describes ? describing_text(node) : platform_description(tree, node, entered);
         if (!headers.empty() && !self->describes)
                 description = std::string{headers} +
                         (description && !description->empty() ? ", " + *description : "");
@@ -1960,6 +1976,15 @@ Host::refresh()
                 else
                         m_headers.leave();
 
+                auto texts = std::map<uint32_t, std::string>{};
+                for (auto const id : ordered)
+                        if (auto text = described_text(*tree, *tree->get(id), id == focus); !text.empty())
+                                texts.emplace(id, std::move(text));
+                auto const text_of = [&](uint32_t id) {
+                        auto const it = texts.find(id);
+                        return it == texts.end() ? std::string{} : it->second;
+                };
+
                 /* Before anything else is updated: a description that changes
                  * is read from the nodes it comes from. A cell whose headers
                  * are said gets those texts in its own description instead,
@@ -1969,7 +1994,7 @@ Host::refresh()
                 for (auto const id : ordered) {
                         auto nodes = std::vector<VteOsc508Node*>{};
                         if (m_headers.text(id).empty()) {
-                                for (auto const other : describing_nodes(*tree, shown, *tree->get(id))) {
+                                for (auto const other : describing_nodes(*tree, shown, *tree->get(id), text_of(id))) {
                                         describing.insert(other);
                                         nodes.push_back(m_nodes[other]);
                                 }
@@ -1998,7 +2023,7 @@ Host::refresh()
                          * what a screen reader then remembers. Before that it
                          * keeps the name until the node is shown. */
                         if (id != leaving)
-                                node_update(object, *tree, *tree->get(id), accepts, m_headers.text(id), id == focus);
+                                node_update(object, *tree, *tree->get(id), accepts, m_headers.text(id), text_of(id), id == focus);
                         gtk_accessible_set_accessible_parent(GTK_ACCESSIBLE(object),
                                                              parent ? GTK_ACCESSIBLE(parent) : GTK_ACCESSIBLE(m_widget),
                                                              object->next && object->next->widget ?
@@ -2019,7 +2044,7 @@ Host::refresh()
                 update_focus(focus);
                 if (leaving != 0) {
                         node_set_related(m_nodes[leaving], GTK_ACCESSIBLE_RELATION_DESCRIBED_BY, leaving_described_by);
-                        node_update(m_nodes[leaving], *tree, *tree->get(leaving), accepts, {}, false);
+                        node_update(m_nodes[leaving], *tree, *tree->get(leaving), accepts, {}, text_of(leaving), false);
                 }
                 if (was_node && was == focus)
                         find_moved(*was_node, *tree->get(focus));
@@ -2107,6 +2132,28 @@ Host::update_focus(std::optional<uint32_t> id)
         set(m_focused, false);
         set(target, true);
         m_focused = target;
+}
+
+/* The text that the description of a combo box starts with. Orca reads it as the
+ * box gets the focus. After that every change of the description would be said
+ * over the echo of what the user types. So there's none from the first change
+ * on, unless that would have Orca say the rest: then the old one stays. */
+std::string
+Host::described_text(Tree const& tree,
+                     Node const& node,
+                     bool has_focus)
+{
+        auto const text = combo_box_text(tree, node);
+        if (!has_focus)
+                return text;
+        auto const own = own_description(tree, node).value_or("");
+        if (!m_focused || m_focused->id != node.id) {
+                m_entered = Entered{text, own};
+                return text;
+        }
+        if (own != m_entered.description || (own.empty() && text != m_entered.text))
+                m_entered = Entered{{}, own};
+        return m_entered.text;
 }
 
 /* When the focused node gets another name, the user has to hear it (§11.2).

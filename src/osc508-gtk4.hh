@@ -86,6 +86,12 @@ private:
                 uint64_t said{0};
         };
 
+        /* What the description of a combo box had as it got the focus */
+        struct Entered {
+                std::string text;
+                std::string description;
+        };
+
         static uint64_t now() noexcept { return g_get_monotonic_time() / 1000; }
         static GtkAccessible* first_accessible_child(GtkAccessible* accessible);
         void after();
@@ -96,6 +102,9 @@ private:
         void release_text();
         void drop_nodes();
         void update_focus(std::optional<uint32_t> id);
+        std::string described_text(Tree const& tree,
+                                   Node const& node,
+                                   bool has_focus);
         void present_name(Tree const& tree, Node const& node);
         void find_moved(Node const& before, Node const& node);
         void present_move();
@@ -138,6 +147,7 @@ private:
         VteOsc508Node* m_focused{nullptr};
         std::optional<Said> m_active_said{};
         std::optional<Name> m_name{};
+        Entered m_entered{};
         std::map<uint32_t, LiveText> m_live{};
         HeaderNews m_headers{};
 
