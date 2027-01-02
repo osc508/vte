@@ -688,6 +688,8 @@ pthreads_dep      = dependency('threads')
 liblz4_dep        = dependency('liblz4', version: '>=' + liblz4_req_version)
 simdutf_dep       = dependency('simdutf', version: '>=' + simdutf_req_version, required: true, default_options: simdutf_default_options)
 
+json_dep          = dependency('nlohmann_json')
+
 sysprof_dep       = dependency('sysprof-capture-4', required: get_option('sysprof'))
 config_h.set10('WITH_SYSPROF', sysprof_dep.found())
 

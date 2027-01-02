@@ -90,6 +90,7 @@ static_assert(CHAR_BIT == 8, "Weird");
 #include "vteaccess.h"
 #elif VTE_GTK == 4
 #include "vteaccess-gtk4.h"
+#include "osc508-gtk4.hh"
 #endif
 #endif
 
@@ -1430,6 +1431,11 @@ public:
         }
 
 #else
+
+#if WITH_A11Y && VTE_GTK == 4
+        /* The accessibility tree of the program in the terminal */
+        std::shared_ptr<vte::osc508::Host> m_osc508{};
+#endif
 
         inline constexpr void emit_text_deleted() const noexcept { }
         inline constexpr void emit_text_inserted() const noexcept { }

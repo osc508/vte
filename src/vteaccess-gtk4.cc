@@ -76,6 +76,10 @@ typedef struct _VteAccessibleText
         VteAccessibleTextContents  contents[2];
         guint                      contents_flip : 1;
         guint                      text_scrolled : 1;
+        /* Whether the program describes its interface instead (OSC 508) */
+        guint                      hidden : 1;
+        /* Whether something wasn't reported while the text was held back */
+        guint                      held : 1;
 } VteAccessibleText;
 
 static inline gboolean
@@ -86,6 +90,8 @@ _pango_color_equal(const PangoColor *a,
                a->green == b->green &&
                a->blue  == b->blue;
 }
+
+static VteAccessibleText *vte_accessible_text_get (VteTerminal *terminal);
 
 static void
 vte_accessible_text_contents_init (VteAccessibleTextContents *contents)
@@ -282,7 +288,8 @@ vte_accessible_text_contents_snapshot (VteAccessibleTextContents *contents,
         GString *gstr = g_string_new (nullptr);
 
         try {
-                impl->get_text_displayed_a11y (gstr, &contents->attrs);
+                if (!vte_accessible_text_get (terminal)->hidden)
+                        impl->get_text_displayed_a11y (gstr, &contents->attrs);
         } catch (...) {
                 g_string_truncate (gstr, 0);
         }
@@ -809,6 +816,28 @@ _vte_accessible_text_iface_init (GtkAccessibleTextInterface *iface)
 #endif
 }
 
+/* Whether to say nothing about the text yet, because a program that is
+ * starting may be about to describe its interface (OSC 508). */
+static gboolean
+vte_accessible_text_hold (VteTerminal       *terminal,
+                          VteAccessibleText *state)
+{
+        auto const impl = _vte_terminal_get_impl (terminal);
+
+        if (!impl->m_osc508)
+                return FALSE;
+
+        /* A tree that came along with this text goes first, because the text
+         * isn't news if the tree describes it. */
+        impl->m_osc508->flush ();
+
+        if (state->hidden || !impl->m_osc508->holds_text ())
+                return FALSE;
+
+        state->held = TRUE;
+        return TRUE;
+}
+
 static void
 vte_accessible_text_contents_changed (VteTerminal       *terminal,
                                       VteAccessibleText *state)
@@ -826,6 +855,9 @@ vte_accessible_text_contents_changed (VteTerminal       *terminal,
 
         if (!vte_terminal_get_enable_a11y (terminal))
           return;
+
+        if (vte_accessible_text_hold (terminal, state))
+                return;
 
         if (state->text_scrolled) {
                 state->text_scrolled = FALSE;
@@ -935,6 +967,9 @@ vte_accessible_text_cursor_moved (VteTerminal       *terminal,
         if (!vte_terminal_get_enable_a11y (terminal))
           return;
 
+        if (vte_accessible_text_hold (terminal, state))
+                return;
+
         contents = &state->contents[state->contents_flip];
 
         long ccol, crow;
@@ -987,6 +1022,37 @@ vte_accessible_text_selection_changed (VteTerminal       *terminal,
 
         gtk_accessible_text_update_caret_position (GTK_ACCESSIBLE_TEXT (terminal));
         gtk_accessible_text_update_selection_bound (GTK_ACCESSIBLE_TEXT (terminal));
+}
+
+void
+_vte_accessible_text_set_hidden (GtkAccessibleText *accessible,
+                                 gboolean           hidden)
+{
+        VteTerminal *terminal = VTE_TERMINAL (accessible);
+        VteAccessibleText *state = vte_accessible_text_get (terminal);
+
+        if (state->hidden == !!hidden)
+                return;
+
+        state->hidden = !!hidden;
+        state->text_scrolled = FALSE;
+        state->held = FALSE;
+        vte_accessible_text_contents_changed (terminal, state);
+}
+
+/* Reports what changed while the text was held back. */
+void
+_vte_accessible_text_update (GtkAccessibleText *accessible)
+{
+        VteTerminal *terminal = VTE_TERMINAL (accessible);
+        VteAccessibleText *state = vte_accessible_text_get (terminal);
+
+        if (!state->held)
+                return;
+
+        state->held = FALSE;
+        state->text_scrolled = FALSE;
+        vte_accessible_text_contents_changed (terminal, state);
 }
 
 void
@@ -1073,6 +1139,9 @@ _vte_accessible_text_scrolled (GtkAccessibleText *accessible, long delta)
         g_assert (state->terminal == terminal);
 
         if (!vte_terminal_get_enable_a11y (terminal))
+                return;
+
+        if (vte_accessible_text_hold (terminal, state) || state->hidden)
                 return;
 
         _vte_debug_print (vte::debug::category::ALLY,

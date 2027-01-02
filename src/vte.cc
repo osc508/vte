@@ -250,6 +250,8 @@ Terminal::unset_widget() noexcept
 {
 #if WITH_A11Y && VTE_GTK == 3
         set_accessible(nullptr);
+#elif WITH_A11Y && VTE_GTK == 4
+        m_osc508.reset();
 #endif
 
         m_real_widget = nullptr;
@@ -1969,6 +1971,8 @@ Terminal::queue_adjustment_value_changed(double v, bool force)
         invalidate_all();
         match_contents_clear();
         emit_text_scrolled(dy);
+        if (m_osc508)
+                m_osc508->scrolled();
         queue_contents_changed();
 }
 
@@ -5016,6 +5020,10 @@ Terminal::im_commit(std::string_view const& str)
         _vte_debug_print(vte::debug::category::EVENTS,
                          "Input method committed `{}'",
                          str);
+#if WITH_A11Y && VTE_GTK == 4
+        if (m_osc508)
+                m_osc508->text_committed();
+#endif
         send_child(str);
 
 	/* Committed text was committed because the user pressed a key, so
@@ -5428,6 +5436,10 @@ Terminal::widget_key_press(vte::platform::KeyEvent const& event)
 		/* Unless it's a modifier key, hide the pointer. */
 		if (!modifier) {
                         set_pointer_autohidden(true);
+#if WITH_A11Y && VTE_GTK == 4
+                        if (m_osc508)
+                                m_osc508->key_pressed(keyval, m_modifiers);
+#endif
 		}
 
 		/* We steal many keypad keys here. */
@@ -7749,6 +7761,11 @@ Terminal::widget_focus_in()
 		invalidate_cursor_once();
                 maybe_feed_focus_event(true);
 	}
+
+#if WITH_A11Y && VTE_GTK == 4
+        if (m_osc508)
+                m_osc508->focus_changed();
+#endif
 }
 
 void
@@ -7778,6 +7795,11 @@ Terminal::widget_focus_out()
 
 	m_has_focus = false;
 	check_cursor_blink();
+
+#if WITH_A11Y && VTE_GTK == 4
+        if (m_osc508)
+                m_osc508->focus_changed();
+#endif
 }
 
 void
@@ -8436,6 +8458,8 @@ Terminal::set_scroll_value(double value)
                 invalidate_all();
                 match_contents_clear();
                 emit_text_scrolled(dy);
+                if (m_osc508)
+                        m_osc508->scrolled();
                 queue_contents_changed();
         } else {
                 _vte_debug_print(vte::debug::category::ADJ, "Not scrolling");
@@ -10857,6 +10881,11 @@ Terminal::reset(Terminal::ResetType type)
 
         if (from_api && !m_input_enabled)
                 return;
+
+#if WITH_A11Y && VTE_GTK == 4
+        if (m_osc508)
+                m_osc508->end();
+#endif
 
         auto const hard = type != ResetType::DECSTR;
         auto const clear_screen =

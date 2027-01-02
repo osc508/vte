@@ -176,7 +176,9 @@ private:
 #if WITH_A11Y && VTE_GTK == 4
 # define VTE_IMPLEMENT_ACCESSIBLE_TEXT \
   G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE_TEXT, \
-                        _vte_accessible_text_iface_init)
+                        _vte_accessible_text_iface_init) \
+  G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE, \
+                        vte::osc508::Host::accessible_iface_init)
 #else
 # define VTE_IMPLEMENT_ACCESSIBLE_TEXT
 #endif
@@ -905,6 +907,8 @@ try
 
 #if WITH_A11Y && VTE_GTK == 4
         _vte_accessible_text_init(GTK_ACCESSIBLE_TEXT(terminal));
+        auto const impl = _vte_terminal_get_impl(terminal);
+        impl->m_osc508 = std::make_shared<vte::osc508::Host>(GTK_WIDGET(terminal), impl);
 #endif
 }
 catch (...)
