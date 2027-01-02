@@ -1897,7 +1897,7 @@ Host::refresh()
                 auto frames = std::map<uint32_t, GdkRectangle>{};
                 /* A node covers its bounds, or else what its children do, or
                  * else everything. Returns whether anything says where it is. */
-                auto nowhere = std::vector<uint32_t>{};
+                auto nowhere = std::set<uint32_t>{};
                 auto const frame_of = [&](auto const& self, uint32_t id) -> bool {
                         auto const& node = *tree->get(id);
                         auto bounded = false;
@@ -1922,7 +1922,7 @@ Host::refresh()
                         }
                         frames[id] = frame;
                         if (!bounded)
-                                nowhere.push_back(id);
+                                nowhere.insert(id);
                         return bounded;
                 };
                 /* If other nodes do say where they are, one that covers
@@ -1930,6 +1930,44 @@ Host::refresh()
                 if (frame_of(frame_of, tree->root))
                         for (auto const id : nowhere)
                                 frames[id] = {};
+
+                /* Text that's scrolled out of view has no bounds either, and
+                 * can be scrolled to (§7.7). Each part has a row of its own
+                 * outside the window, above or below it, in the order of the
+                 * tree. With one place on the screen for all of them, Orca
+                 * reads them there as one long line. */
+                auto const window = gtk_widget_get_root(m_widget);
+                auto const away = window ? std::max(whole.height, gtk_widget_get_height(GTK_WIDGET(window))) : whole.height;
+                auto const line = int(std::max(1L, long(t.m_cell_height)));
+                auto const scrolled_out = [&](uint32_t id) {
+                        auto const& node = *tree->get(id);
+                        return !node.bounds && std::ranges::find(node.actions, "scroll_into_view") != node.actions.end() &&
+                                nowhere.contains(id);
+                };
+                auto const place = [&](auto const& self, uint32_t id, uint32_t box,
+                                       std::vector<uint32_t>& above, std::vector<uint32_t>& below, bool& seen) -> void {
+                        if (scrolled_out(id))
+                                (seen ? below : above).push_back(id);
+                        auto const own = id == box || bool(tree->get(id)->bounds);
+                        auto before = std::vector<uint32_t>{}, after = std::vector<uint32_t>{};
+                        auto inside = false;
+                        for (auto const child : tree->get(id)->children)
+                                if (shown.contains(child))
+                                        self(self, child, box, own ? before : above, own ? after : below, own ? inside : seen);
+                        if (!own)
+                                return;
+                        seen = true;
+                        auto const around = frames[id];
+                        auto top = -away - line * int(before.size());
+                        for (auto const part : before)
+                                frames[part] = {around.x, std::exchange(top, top + line), around.width, line};
+                        top = whole.height + away;
+                        for (auto const part : after)
+                                frames[part] = {around.x, std::exchange(top, top + line), around.width, line};
+                };
+                auto above = std::vector<uint32_t>{}, below = std::vector<uint32_t>{};
+                auto seen = false;
+                place(place, tree->root, tree->root, above, below, seen);
 
                 /* Link the nodes up and bring them up to date. */
                 for (auto const& [id, object] : m_nodes) {
