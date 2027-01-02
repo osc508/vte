@@ -183,9 +183,23 @@ node_get_bounds(GtkAccessible* accessible,
         return true;
 }
 
+/* By which the element that a screen reader says it's at can be told from
+ * others, see follow_reader(). GTK keeps its D-Bus paths to itself. */
+static char*
+node_get_accessible_id(GtkAccessible* accessible)
+{
+        auto const self = NODE(accessible);
+        auto const host = self->terminal ?
+                static_cast<vte::osc508::Host*>(g_object_get_data(G_OBJECT(self->terminal), k_host_key)) : nullptr;
+        return host ? g_strdup((host->reader_prefix() + std::to_string(self->id)).c_str()) : nullptr;
+}
+
 static void
 node_accessible_init(GtkAccessibleInterface* iface)
 {
+#if GTK_CHECK_VERSION(4, 22, 0)
+        iface->get_accessible_id = node_get_accessible_id;
+#endif
         iface->get_at_context = node_get_at_context;
         iface->get_platform_state = node_get_platform_state;
         iface->get_accessible_parent = node_get_accessible_parent;
@@ -844,6 +858,12 @@ secret_accessible_init(GtkAccessibleInterface* iface)
                 auto const node = SECRET(self)->node;
                 return node && node_get_bounds(GTK_ACCESSIBLE(node), x, y, width, height);
         };
+#if GTK_CHECK_VERSION(4, 22, 0)
+        iface->get_accessible_id = [](GtkAccessible* self) -> char* {
+                auto const node = SECRET(self)->node;
+                return node ? node_get_accessible_id(GTK_ACCESSIBLE(node)) : nullptr;
+        };
+#endif
 }
 
 /* There is never any text: the program doesn't send it (§12.3). */
@@ -1487,16 +1507,145 @@ orca_skips(std::string const& before,
 
 namespace vte::osc508 {
 
+#if GTK_CHECK_VERSION(4, 22, 0)
+
+/* A screen reader such as Orca doesn't ask an application to scroll to what
+ * it's reading, but tells everyone on the accessibility bus where it is, for
+ * magnifiers. That's how text that's scrolled out of view can come into view
+ * as it's read (§11.2). */
+
+static std::set<Host*> s_hosts;
+
+static void
+reader_answered(GObject* source,
+                GAsyncResult* result,
+                void*)
+{
+        auto const reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, nullptr);
+        if (!reply)
+                return;
+        GVariant* value = nullptr;
+        g_variant_get(reply, "(v)", &value);
+        if (g_variant_is_of_type(value, G_VARIANT_TYPE_STRING)) {
+                auto const id = std::string{g_variant_get_string(value, nullptr)};
+                for (auto const host : s_hosts)
+                        if (host->reader_at(id))
+                                break;
+        }
+        g_variant_unref(value);
+        g_variant_unref(reply);
+}
+
+static void
+reader_moved(GDBusConnection* connection,
+             char const*,
+             char const*,
+             char const*,
+             char const* signal,
+             GVariant* parameters,
+             void*)
+{
+        static auto by_mouse = false;
+        if (s_hosts.empty() || !g_variant_is_of_type(parameters, G_VARIANT_TYPE("(siiva{sv})")))
+                return;
+        char const* detail;
+        GVariant* where = nullptr;
+        g_variant_get(parameters, "(&siiv@a{sv})", &detail, nullptr, nullptr, &where, nullptr);
+        /* What the pointer is over is in view already. */
+        if (g_str_equal(signal, "ModeChanged"))
+                by_mouse = g_str_has_prefix(detail, "mouse");
+        else if (!by_mouse && g_variant_is_of_type(where, G_VARIANT_TYPE("(so)"))) {
+                char const* name;
+                char const* path;
+                g_variant_get(where, "(&s&o)", &name, &path);
+                g_dbus_connection_call(connection, name, path,
+                                       "org.freedesktop.DBus.Properties", "Get",
+                                       g_variant_new("(ss)", "org.a11y.atspi.Accessible", "AccessibleId"),
+                                       G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000,
+                                       nullptr, reader_answered, nullptr);
+        }
+        g_variant_unref(where);
+}
+
+static void
+follow_reader()
+{
+        static auto started = false;
+        if (std::exchange(started, true))
+                return;
+        auto const connected = [](GObject*, GAsyncResult* result, void*) {
+                auto const bus = g_dbus_connection_new_for_address_finish(result, nullptr);
+                if (!bus)
+                        return;
+                g_dbus_connection_set_exit_on_close(bus, false);
+                g_dbus_connection_signal_subscribe(bus, nullptr, "org.a11y.atspi.Event.ScreenReader",
+                                                   nullptr, nullptr, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+                                                   reader_moved, nullptr, nullptr);
+                /* The connection stays for as long as the process does. */
+        };
+        auto const addressed = [](GObject* source, GAsyncResult* result, void* connected) {
+                auto const reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, nullptr);
+                if (!reply)
+                        return;
+                char const* address;
+                g_variant_get(reply, "(&s)", &address);
+                g_dbus_connection_new_for_address(address,
+                                                  GDBusConnectionFlags(G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+                                                                       G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION),
+                                                  nullptr, nullptr, GAsyncReadyCallback(connected), nullptr);
+                g_variant_unref(reply);
+        };
+        auto const session = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+        if (!session)
+                return;
+        g_dbus_connection_call(session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress",
+                               nullptr, G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NONE, -1, nullptr,
+                               GAsyncReadyCallback(+addressed), (void*)+connected);
+        g_object_unref(session);
+}
+
+std::string
+Host::reader_prefix() const
+{
+        return fmt::format("vte-osc508-{}-{}-", int(getpid()), m_serial);
+}
+
+/* Scrolls to the node once each time the screen reader gets to it, or it
+ * would pull back a user who scrolls on. Returns whether it's one of these. */
+bool
+Host::reader_at(std::string const& id)
+{
+        auto const prefix = reader_prefix();
+        if (!id.starts_with(prefix)) {
+                m_reader_at.reset();
+                return false;
+        }
+        auto const node = uint32_t(g_ascii_strtoull(id.c_str() + prefix.size(), nullptr, 10));
+        if (std::exchange(m_reader_at, node) != node)
+                act([&](Session& session) { return session.act(node, "scroll_into_view"); });
+        return true;
+}
+
+#endif
+
 Host::Host(GtkWidget* widget,
            vte::terminal::Terminal* terminal)
         : m_widget{widget},
           m_terminal{terminal}
 {
         g_object_set_data(G_OBJECT(widget), k_host_key, this);
+#if GTK_CHECK_VERSION(4, 22, 0)
+        static auto serial = 0u;
+        m_serial = ++serial;
+        s_hosts.insert(this);
+#endif
 }
 
 Host::~Host()
 {
+#if GTK_CHECK_VERSION(4, 22, 0)
+        s_hosts.erase(this);
+#endif
         g_object_set_data(G_OBJECT(m_widget), k_host_key, nullptr);
         g_clear_handle_id(&m_poll_source, g_source_remove);
         g_clear_handle_id(&m_refresh_source, g_source_remove);
@@ -1936,6 +2085,13 @@ Host::refresh()
                  * outside the window, above or below it, in the order of the
                  * tree. With one place on the screen for all of them, Orca
                  * reads them there as one long line. */
+#if GTK_CHECK_VERSION(4, 22, 0)
+                if (std::ranges::any_of(tree->nodes, [](auto const& entry) {
+                        auto const& actions = entry.second->actions;
+                        return std::ranges::find(actions, "scroll_into_view") != actions.end();
+                }))
+                        follow_reader();
+#endif
                 auto const window = gtk_widget_get_root(m_widget);
                 auto const away = window ? std::max(whole.height, gtk_widget_get_height(GTK_WIDGET(window))) : whole.height;
                 auto const line = int(std::max(1L, long(t.m_cell_height)));

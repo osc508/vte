@@ -60,6 +60,10 @@ public:
         /* An input method can give text without a key that the terminal sees. */
         void text_committed() noexcept { key_pressed(0, 0); }
         void flush();
+        /* A screen reader got to the element with this id. */
+        bool reader_at(std::string const& id);
+        /* What the accessible ids of this terminal's elements start with */
+        std::string reader_prefix() const;
         /* Whether a program that is starting may be about to describe itself */
         bool holds_text() const noexcept;
 
@@ -150,6 +154,8 @@ private:
         Entered m_entered{};
         std::map<uint32_t, LiveText> m_live{};
         HeaderNews m_headers{};
+        std::optional<uint32_t> m_reader_at{};
+        unsigned m_serial{};
 
 public:
         static void accessible_iface_init(GtkAccessibleInterface* iface);
